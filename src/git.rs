@@ -376,9 +376,11 @@ impl Drop for PackImporter {
 pub fn start_pack_import(repo: &GitRepository) -> Result<PackImporter> {
     let timer = trace::Span::new("git_index_pack");
     let stderr = tempfile::tempfile().context("create index-pack stderr file")?;
+    let fsck_args = fetch_fsck_args(repo)?;
     let mut child = repo
         .git()
         .args(["index-pack", "--stdin"])
+        .args(fsck_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr.try_clone()?))
@@ -391,6 +393,122 @@ pub fn start_pack_import(repo: &GitRepository) -> Result<PackImporter> {
         finished: false,
         _timer: timer,
     })
+}
+
+fn fetch_fsck_args(repo: &GitRepository) -> Result<Vec<String>> {
+    let enabled = match git_config_bool(repo, "fetch.fsckObjects")? {
+        Some(value) => value,
+        None => git_config_bool(repo, "transfer.fsckObjects")?.unwrap_or(false),
+    };
+    let settings = fetch_fsck_settings(repo)?;
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    if settings.is_empty() {
+        return Ok(vec!["--strict".to_owned()]);
+    }
+    Ok(vec![format!("--strict={}", settings.join(","))])
+}
+
+fn git_config_bool(repo: &GitRepository, key: &str) -> Result<Option<bool>> {
+    let output = repo
+        .git()
+        .args(["config", "--bool", "--get", key])
+        .output()
+        .with_context(|| format!("read Git config {key}"))?;
+    if output.status.success() {
+        let value = String::from_utf8(output.stdout)?.trim().to_owned();
+        return match value.as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => bail!("git config returned invalid boolean for {key}: {value:?}"),
+        };
+    }
+    if output.status.code() == Some(1) && output.stdout.is_empty() {
+        return Ok(None);
+    }
+    bail!(
+        "git config {key} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+fn fetch_fsck_settings(repo: &GitRepository) -> Result<Vec<String>> {
+    let output = repo
+        .git()
+        .args(["config", "--null", "--get-regexp", r"^fetch\.fsck\."])
+        .output()
+        .context("read fetch.fsck Git config")?;
+    if !output.status.success() {
+        if output.status.code() == Some(1) && output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        bail!(
+            "git config fetch.fsck settings failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+
+    let skip_lists = git_config_paths(repo, "fetch.fsck.skipList")?;
+    let mut skip_lists = skip_lists.into_iter();
+    let mut settings = Vec::new();
+    for record in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(separator) = record.iter().position(|byte| *byte == b'\n') else {
+            bail!("invalid git config fetch.fsck output")
+        };
+        let key = std::str::from_utf8(&record[..separator])?;
+        let value = std::str::from_utf8(&record[separator + 1..])?;
+        let Some(setting) = key.strip_prefix("fetch.fsck.") else {
+            bail!("invalid git config fetch.fsck key {key:?}")
+        };
+        if setting == "skiplist" {
+            let path = skip_lists
+                .next()
+                .context("fetch.fsck.skipList config values did not match")?;
+            if !path.is_empty() {
+                settings.push(format!("skiplist={path}"));
+            }
+        } else {
+            if value.is_empty() {
+                bail!("fetch.fsck.{setting} must have a value")
+            }
+            settings.push(format!("{setting}={value}"));
+        }
+    }
+    if skip_lists.next().is_some() {
+        bail!("fetch.fsck.skipList config values did not match")
+    }
+    Ok(settings)
+}
+
+fn git_config_paths(repo: &GitRepository, key: &str) -> Result<Vec<String>> {
+    let output = repo
+        .git()
+        .args(["config", "--null", "--path", "--get-all", key])
+        .output()
+        .with_context(|| format!("read Git config {key}"))?;
+    if !output.status.success() {
+        if output.status.code() == Some(1) && output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        bail!(
+            "git config {key} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+
+    let mut values: Vec<_> = output.stdout.split(|byte| *byte == 0).collect();
+    if values.last().is_some_and(|value| value.is_empty()) {
+        values.pop();
+    }
+    values
+        .into_iter()
+        .map(|value| String::from_utf8(value.to_vec()).context("Git config path is not UTF-8"))
+        .collect()
 }
 
 fn read_process_error(file: &mut File) -> String {
