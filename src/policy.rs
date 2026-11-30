@@ -263,6 +263,9 @@ impl PolicyState {
             if new.label != old.label {
                 bail!("policy changed a device's label")
             }
+            if new.roles != old.roles {
+                bail!("policy changed a device's roles")
+            }
             if old.revoked_at.is_some() && new.revoked_at != old.revoked_at {
                 bail!("policy changed or reactivated a revoked device")
             }
