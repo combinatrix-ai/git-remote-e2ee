@@ -400,10 +400,10 @@ fn fetch_fsck_args(repo: &GitRepository) -> Result<Vec<String>> {
         Some(value) => value,
         None => git_config_bool(repo, "transfer.fsckObjects")?.unwrap_or(false),
     };
-    let settings = fetch_fsck_settings(repo)?;
     if !enabled {
         return Ok(Vec::new());
     }
+    let settings = fetch_fsck_settings(repo)?;
     if settings.is_empty() {
         return Ok(vec!["--strict".to_owned()]);
     }
