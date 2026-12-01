@@ -1020,51 +1020,88 @@ fn validate_future_revocation_capacity(
     manifest: &Manifest,
     current_header: &ManifestHeader,
 ) -> Result<()> {
-    let Some((policy_region_len, next_reader_count)) = policy.future_revocation_region()? else {
+    let Some(future_object_len) =
+        future_revocation_manifest_upper_bound(policy, manifest, current_header)?
+    else {
         return Ok(());
     };
-    let Some(next_generation) = manifest.generation.checked_add(1) else {
-        return Ok(());
-    };
-    let next_reader_bucket = next_reader_count
-        .checked_next_power_of_two()
-        .context("future padded reader count is too large")?
-        .max(MIN_GENERATION_ENVELOPES);
-    if next_reader_bucket > current_header.generation_key_envelopes.len() {
-        bail!("future revocation would increase the padded reader count")
+
+    if future_object_len as u64 > crate::storage::MAX_MANIFEST_BYTES {
+        bail!(
+            "cannot publish this push: a future policy revocation would exceed the 16 MiB manifest limit"
+        )
     }
+    Ok(())
+}
+
+fn future_revocation_manifest_upper_bound(
+    policy: &PolicyState,
+    manifest: &Manifest,
+    current_header: &ManifestHeader,
+) -> Result<Option<usize>> {
+    let Some(policy_region_len) = policy.future_revocation_region_len()? else {
+        return Ok(None);
+    };
+    if manifest.generation.checked_add(1).is_none() {
+        return Ok(None);
+    }
+
+    let reader_bucket = current_header.generation_key_envelopes.len();
     let mut future_header = current_header.clone();
-    future_header.generation = next_generation;
+    future_header.generation = u64::MAX;
     future_header.previous = Some("0".repeat(64));
-    future_header
-        .generation_key_envelopes
-        .truncate(next_reader_bucket);
-    let future_header_len = serde_json::to_vec(&future_header)?.len();
-    let predecessor_link_len = base64_encoded_len(SYMMETRIC_ENVELOPE_OVERHEAD + 32)?;
+    let future_header_bytes = serde_json::to_vec(&future_header)?;
+
+    let future_content = SealedHeaderContent {
+        policy_id: "0".repeat(64),
+        policy_generation: u64::MAX,
+        signer_device_id: "0".repeat(64),
+        authorization: ManifestAuthorization::PolicyTransition,
+        total_pack_count: u64::MAX,
+        envelope_audit: vec![
+            EnvelopeAuditEntry::Recipient {
+                device_id: "0".repeat(64),
+                encapsulation_seed: BASE64.encode([0_u8; 32]),
+            };
+            reader_bucket
+        ],
+    };
+    let future_content_bytes = serde_json::to_vec(&future_content)?;
+    let future_sealed_header = SealedHeaderEnvelope {
+        content: BASE64.encode(future_content_bytes),
+        signature: BASE64.encode([0_u8; 64]),
+    };
+    let future_sealed_header_len = serde_json::to_vec(&future_sealed_header)?.len();
+    let sealed_region_len = sealed_header_region_length(reader_bucket)?;
+    let sealed_region_capacity = sealed_region_len
+        .checked_sub(REGION_LENGTH_PREFIX_BYTES)
+        .context("sealed header region is shorter than its length prefix")?;
+    if future_sealed_header_len > sealed_region_capacity {
+        bail!("future sealed header does not fit its reader bucket")
+    }
+
     let future_body = ManifestBody {
         refs: manifest.refs.clone(),
         new_packs: Vec::new(),
-        predecessor_key_wrap: Some("A".repeat(predecessor_link_len)),
+        predecessor_key_wrap: Some(BASE64.encode([0_u8; SYMMETRIC_ENVELOPE_OVERHEAD + 32])),
         introduced_policy: Some(String::new()),
     };
-    let body_with_empty_policy = serde_json::to_vec(&future_body)?.len();
-    let body_plaintext_len = body_with_empty_policy
-        .checked_sub(2)
-        .and_then(|len| len.checked_add(base64_encoded_len(policy_region_len).ok()?))
+    let future_body_len = serde_json::to_vec(&future_body)?
+        .len()
+        .checked_add(base64_encoded_len(policy_region_len)?)
         .context("future revocation manifest body size overflow")?;
-    let sealed_plaintext_len = sealed_header_region_length(next_reader_bucket)?;
     let empty_envelope_len = serde_json::to_vec(&ManifestEnvelope {
         header: String::new(),
         sealed_header_ciphertext: String::new(),
         body_ciphertext: String::new(),
     })?
     .len();
-    let header_base64_len = base64_encoded_len(future_header_len)?;
-    let sealed_ciphertext_len = sealed_plaintext_len
+    let header_base64_len = base64_encoded_len(future_header_bytes.len())?;
+    let sealed_ciphertext_len = sealed_region_len
         .checked_add(SYMMETRIC_ENVELOPE_OVERHEAD)
         .context("future revocation sealed header size overflow")?;
     let sealed_base64_len = base64_encoded_len(sealed_ciphertext_len)?;
-    let body_ciphertext_len = body_plaintext_len
+    let body_ciphertext_len = future_body_len
         .checked_add(SYMMETRIC_ENVELOPE_OVERHEAD)
         .context("future revocation body size overflow")?;
     let body_base64_len = base64_encoded_len(body_ciphertext_len)?;
@@ -1073,12 +1110,7 @@ fn validate_future_revocation_capacity(
         .and_then(|len| len.checked_add(sealed_base64_len))
         .and_then(|len| len.checked_add(body_base64_len))
         .context("future revocation manifest size overflow")?;
-    if future_object_len as u64 > crate::storage::MAX_MANIFEST_BYTES {
-        bail!(
-            "cannot publish this push: a future policy revocation would exceed the 16 MiB manifest limit"
-        )
-    }
-    Ok(())
+    Ok(Some(future_object_len))
 }
 
 fn base64_encoded_len(bytes: usize) -> Result<usize> {
@@ -1162,6 +1194,85 @@ mod tests {
             predecessor_key_wrap: (generation > 0).then(|| BASE64.encode([7_u8; 64])),
             introduced_policy: None,
         }
+    }
+
+    fn policy_with_readers_and_roleless_device(
+        owner: &KeyFile,
+        reader_count: usize,
+        policy_generation: u64,
+    ) -> PolicyState {
+        let (mut policy, _) = PolicyState::genesis(owner, "owner").unwrap();
+        for _ in 1..reader_count {
+            let reader = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
+            policy = add_reader(owner, &policy, &reader);
+        }
+
+        let roleless = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
+        let mut devices = policy.body.devices.clone();
+        devices.push(DeviceRecord {
+            public: roleless.public_device().unwrap(),
+            label: format!("roleless-{}", policy.body.generation),
+            roles: DeviceRoles {
+                reader: false,
+                writer: false,
+                administrator: false,
+            },
+            revoked_at: None,
+        });
+        policy = PolicyState::successor(&policy, devices, owner).unwrap().0;
+
+        while policy.body.generation < policy_generation {
+            policy = PolicyState::successor(&policy, policy.body.devices.clone(), owner)
+                .unwrap()
+                .0;
+        }
+        policy
+    }
+
+    fn revoke_roleless_device(owner: &KeyFile, parent: &PolicyState) -> (PolicyState, Vec<u8>) {
+        let mut devices = parent.body.devices.clone();
+        let roleless = devices
+            .iter_mut()
+            .find(|device| {
+                device.active()
+                    && !device.roles.reader
+                    && !device.roles.writer
+                    && !device.roles.administrator
+            })
+            .unwrap();
+        roleless.revoked_at = Some(parent.body.generation + 1);
+        let (policy, bytes) = PolicyState::successor(parent, devices, owner).unwrap();
+        policy.validate_successor(parent).unwrap();
+        (policy, bytes)
+    }
+
+    fn transition_manifest(
+        policy: &PolicyState,
+        policy_bytes: Option<Vec<u8>>,
+        generation: u64,
+        authorization: ManifestAuthorization,
+        previous: Option<String>,
+        generation_key: &[u8; 32],
+        previous_key: &[u8; 32],
+    ) -> Manifest {
+        let mut manifest = manifest_for(policy, generation, authorization);
+        if previous.is_some() {
+            manifest.previous = previous;
+        }
+        manifest.introduced_policy = policy_bytes;
+        if let Some(previous) = manifest.previous.as_deref() {
+            manifest.predecessor_key_wrap = Some(
+                wrap_predecessor_key(
+                    generation_key,
+                    previous_key,
+                    &manifest.repository_root,
+                    generation,
+                    previous,
+                )
+                .unwrap(),
+            );
+        }
+        manifest
     }
 
     fn rewrite_signed_manifest(
@@ -1700,6 +1811,132 @@ mod tests {
 
         assert!(peek_manifest_header(&future).is_ok());
         assert!(is_unsupported(open_manifest(&future, &generation_key)));
+    }
+
+    #[test]
+    fn future_revocation_reservation_is_an_upper_bound() {
+        for reader_count in [4, 8] {
+            for generation in [9, 99] {
+                let owner = KeyFile::generate();
+                let policy =
+                    policy_with_readers_and_roleless_device(&owner, reader_count, generation);
+                let current_key = random_key();
+                let previous_key = random_key();
+                let current_manifest = transition_manifest(
+                    &policy,
+                    None,
+                    generation,
+                    ManifestAuthorization::Writer,
+                    None,
+                    &current_key,
+                    &previous_key,
+                );
+                let current_bytes = seal_manifest(
+                    &owner,
+                    &policy,
+                    &current_key,
+                    ManifestAuthorization::Writer,
+                    current_manifest.clone(),
+                )
+                .unwrap();
+                let current_header = peek_manifest_header(&current_bytes).unwrap();
+                assert_eq!(current_header.generation_key_envelopes.len(), reader_count);
+                assert!(policy.body.devices.iter().any(|device| {
+                    device.active()
+                        && !device.roles.reader
+                        && !device.roles.writer
+                        && !device.roles.administrator
+                }));
+                let reserved_len = future_revocation_manifest_upper_bound(
+                    &policy,
+                    &current_manifest,
+                    &current_header,
+                )
+                .unwrap()
+                .unwrap();
+
+                let (revoked, revoked_bytes) = revoke_roleless_device(&owner, &policy);
+                let next_key = random_key();
+                let current_id = crate::crypto::object_id(&current_bytes);
+                let next_manifest = transition_manifest(
+                    &revoked,
+                    Some(revoked_bytes),
+                    generation + 1,
+                    ManifestAuthorization::PolicyTransition,
+                    Some(current_id),
+                    &next_key,
+                    &current_key,
+                );
+                let next_bytes = seal_manifest(
+                    &owner,
+                    &revoked,
+                    &next_key,
+                    ManifestAuthorization::PolicyTransition,
+                    next_manifest,
+                )
+                .unwrap();
+
+                assert_eq!(
+                    peek_manifest_header(&next_bytes)
+                        .unwrap()
+                        .generation_key_envelopes
+                        .len(),
+                    reader_count
+                );
+                assert!(
+                    next_bytes.len() <= reserved_len,
+                    "P={reader_count}, generation={generation}: actual={}, reserved={reserved_len}",
+                    next_bytes.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reservation_is_monotonic_across_generation_digits() {
+        let owner = KeyFile::generate();
+        let policy = policy_with_readers_and_roleless_device(&owner, 4, 8);
+        let current_key = random_key();
+        let previous_key = random_key();
+        let current_manifest = transition_manifest(
+            &policy,
+            None,
+            8,
+            ManifestAuthorization::Writer,
+            None,
+            &current_key,
+            &previous_key,
+        );
+        let current_bytes = seal_manifest(
+            &owner,
+            &policy,
+            &current_key,
+            ManifestAuthorization::Writer,
+            current_manifest,
+        )
+        .unwrap();
+
+        let (revoked, revoked_bytes) = revoke_roleless_device(&owner, &policy);
+        let next_key = random_key();
+        let revoke_manifest = transition_manifest(
+            &revoked,
+            Some(revoked_bytes),
+            9,
+            ManifestAuthorization::PolicyTransition,
+            Some(crate::crypto::object_id(&current_bytes)),
+            &next_key,
+            &current_key,
+        );
+        assert!(
+            seal_manifest(
+                &owner,
+                &revoked,
+                &next_key,
+                ManifestAuthorization::PolicyTransition,
+                revoke_manifest,
+            )
+            .is_ok()
+        );
     }
 
     #[test]

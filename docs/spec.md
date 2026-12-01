@@ -106,17 +106,19 @@ HKDF-SHA-256(
 )[0..24]
 ```
 
-Readers MUST recompute this nonce after decryption and reject a sealed header
-that carries any other, and MUST reject a sealed-header plaintext that is not
-the canonical JSON encoding of its `content` and `signature` members. Every
-reader holds the sealed-header subkey, and the signature travels inside the
-sealed header, so it cannot cover the ciphertext. With a free nonce a reader
-could re-encrypt the sealed header and give one signed state a second
-manifest ID. Pack streams carry a fresh random 19-byte nonce prefix; the STREAM
-counter and final-segment marker complete the nonce. Associated data binds the
-object's domain string, repository root, generation, object kind, ordinal or parent manifest
-ID as applicable, and the complete pack-stream header. Sealed-header AAD is the
-exact plaintext header bytes.
+For sealed headers, `plaintext` is the complete padded region defined in
+section 7.1. Readers MUST recompute the nonce over that whole region after
+decryption and reject a sealed header that carries any other nonce. After
+checking the region framing and padding, readers MUST check that the extracted
+content is the canonical JSON encoding of its `content` and `signature`
+members. Every reader holds the sealed-header subkey, and the signature
+travels inside the sealed header, so it cannot cover the ciphertext. With a
+free nonce a reader could re-encrypt the sealed header and give one signed
+state a second manifest ID. Pack streams carry a fresh random 19-byte nonce
+prefix; the STREAM counter and final-segment marker complete the nonce.
+Associated data binds the object's domain string, repository root, generation,
+object kind, ordinal or parent manifest ID as applicable, and the complete
+pack-stream header. Sealed-header AAD is the exact plaintext header bytes.
 
 The signed manifest header contains the full, untruncated commitment:
 
@@ -283,15 +285,19 @@ older keys come from predecessor links. If no envelope opens to a key matching
 `C_t`, the client MUST report that it is not an active reader of the current
 generation, which may mean revoked, never added, or a malformed envelope.
 
-The sealed header contains canonical JSON with the signed content and
-signature. Before encryption, the publisher wraps those exact bytes as
-`u32_le(actual_len) || content || zero padding`. The plaintext is exactly
+The decrypted sealed region is `u32_le(len) || canonical JSON || zero padding`.
+The canonical JSON is the sealed header envelope containing the signed content
+and signature. Before encryption, the publisher prefixes its exact bytes with
+their length and pads the result with zeros. The plaintext region is exactly
 `512 + 256 * P` bytes, where `P` is the padded envelope count in the public
-header. The signed content contains policy ID and generation, signer device ID,
-transition type, cumulative pack count, and one audit entry per envelope. The
-entry is either `(recipient device ID, 32-byte encapsulation seed)` or a dummy
-marker. Every real entry's seed MUST be sampled freshly from the operating
-system CSPRNG and MUST NOT be reused. Audit entries correspond
+header. Readers check canonical JSON on the extracted bytes, after validating
+the declared length, total region length, and zero padding. The deterministic
+nonce covers the complete padded region, including its length prefix and
+padding. The signed content contains policy ID and generation, signer device
+ID, transition type, cumulative pack count, and one audit entry per envelope.
+The entry is either `(recipient device ID, 32-byte encapsulation seed)` or a
+dummy marker. Every real entry's seed MUST be sampled freshly from the
+operating system CSPRNG and MUST NOT be reused. Audit entries correspond
 position-for-position to the sorted envelope list.
 
 The canonical signed header MUST fit in the selected bucket. If it does not,

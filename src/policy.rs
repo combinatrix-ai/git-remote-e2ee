@@ -17,6 +17,12 @@ const POLICY_SIGNATURE_DOMAIN: &[u8] = domain!("policy");
 const POLICY_REGION_BASE_BYTES: usize = 512;
 const POLICY_REGION_BYTES_PER_RECORD: usize = 1024;
 const REGION_LENGTH_PREFIX_BYTES: usize = 4;
+const MAX_U64_DECIMAL_DIGITS: usize = 20;
+const JSON_NULL_BYTES: usize = 4;
+const QUOTED_SHA256_HEX_BYTES: usize = 66;
+const MAX_FUTURE_POLICY_BODY_GROWTH_BYTES: usize = (MAX_U64_DECIMAL_DIGITS - 1)
+    + (QUOTED_SHA256_HEX_BYTES - JSON_NULL_BYTES)
+    + (MAX_U64_DECIMAL_DIGITS - JSON_NULL_BYTES);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,10 +118,10 @@ impl PolicyState {
         Ok(self.exact_object.clone())
     }
 
-    pub(crate) fn future_revocation_region(&self) -> Result<Option<(usize, usize)>> {
-        let Some(next_generation) = self.body.generation.checked_add(1) else {
+    pub(crate) fn future_revocation_region_len(&self) -> Result<Option<usize>> {
+        if self.body.generation.checked_add(1).is_none() {
             return Ok(None);
-        };
+        }
         let active_admins = self
             .body
             .devices
@@ -128,41 +134,32 @@ impl PolicyState {
             .iter()
             .filter(|device| device.active() && device.roles.reader)
             .count();
-        let Some(revoked_index) = self.body.devices.iter().position(|device| {
+        let can_revoke = self.body.devices.iter().any(|device| {
             device.active()
                 && (!device.roles.administrator || active_admins > 1)
                 && (!device.roles.reader || active_readers > 1)
-        }) else {
+        });
+        if !can_revoke {
             return Ok(None);
-        };
+        }
 
-        let current_bytes = self.to_bytes()?;
-        let current_object: PolicyObject = serde_json::from_slice(&current_bytes)?;
-        let mut next_body = self.body.clone();
-        next_body.generation = next_generation;
-        next_body.previous = Some(self.id.clone());
-        next_body.devices[revoked_index].revoked_at = Some(next_generation);
-        let next_body = serde_json::to_vec(&next_body)?;
-        let next_object = PolicyObject {
-            body: BASE64.encode(next_body),
-            signatures: current_object.signatures,
-        };
-        let next_bytes = serde_json::to_vec(&next_object)?;
         let region_len = policy_region_length(self.body.devices.len())?;
-        let capacity = region_len - REGION_LENGTH_PREFIX_BYTES;
-        if current_bytes.len() > capacity || next_bytes.len() > capacity {
+        let capacity = region_len
+            .checked_sub(REGION_LENGTH_PREFIX_BYTES)
+            .context("policy region is shorter than its length prefix")?;
+        let current_bytes_len = self.to_bytes()?.len();
+        let max_encoded_growth = MAX_FUTURE_POLICY_BODY_GROWTH_BYTES
+            .checked_add(2)
+            .and_then(|bytes| bytes.checked_div(3))
+            .and_then(|groups| groups.checked_mul(4))
+            .context("future policy size overflow")?;
+        let max_future_policy_len = current_bytes_len
+            .checked_add(max_encoded_growth)
+            .context("future policy size overflow")?;
+        if max_future_policy_len > capacity {
             bail!("policy history padding bucket cannot fit one more legitimate revocation")
         }
-        let next_readers = self
-            .body
-            .devices
-            .iter()
-            .enumerate()
-            .filter(|(index, device)| {
-                *index != revoked_index && device.active() && device.roles.reader
-            })
-            .count();
-        Ok(Some((region_len, next_readers)))
+        Ok(Some(region_len))
     }
 
     pub fn genesis(key: &KeyFile, owner_label: &str) -> Result<(Self, Vec<u8>)> {
