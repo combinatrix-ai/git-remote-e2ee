@@ -121,7 +121,12 @@ fn assert_import_rejected_without_advancing_checkout(repo: &Path, global_config:
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(checkout_dirs.len(), 1);
-    assert!(!checkout_dirs[0].join("progress.json").exists());
+    let progress_path = checkout_dirs[0].join("progress.json");
+    if progress_path.exists() {
+        let progress: serde_json::Value =
+            serde_json::from_slice(&fs::read(progress_path).unwrap()).unwrap();
+        assert!(progress["imported_generation"].is_null(), "{progress}");
+    }
 }
 
 #[test]

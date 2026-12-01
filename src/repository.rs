@@ -402,13 +402,7 @@ impl<S: Storage> EncryptedRepository<S> {
         }
 
         let chain = self.read_current_chain(pinned.as_ref(), full_check)?;
-        let chain = match self.validate_current_chain(chain, pinned.as_ref(), full_check) {
-            Ok(chain) => chain,
-            Err(error) if progress.binding.is_some() => {
-                return Err(CheckoutFloorMismatch(format!("{error:#}")).into());
-            }
-            Err(error) => return Err(error),
-        };
+        let chain = self.validate_current_chain(chain, pinned.as_ref(), full_check)?;
         if let Some(binding) = &progress.binding {
             self.validate_checkout_binding(&chain, binding)?;
         }
@@ -1223,9 +1217,6 @@ impl<S: Storage> EncryptedRepository<S> {
                             }
                         }
                         Err(error) => {
-                            if checkout_progress.binding.is_some() {
-                                return Err(CheckoutFloorMismatch(format!("{error:#}")).into());
-                            }
                             report.classification = RecoveryClass::Discontinuous;
                             report.reason =
                                 format!("authenticated storage head is discontinuous: {error:#}");

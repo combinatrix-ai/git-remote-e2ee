@@ -486,3 +486,75 @@ fn interrupted_first_use_resumes() {
     assert_eq!(progress["imported_generation"], manifest.generation);
     assert_binding(&progress, &floor_after);
 }
+
+#[test]
+fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let storage = temporary.path().join("storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    let push = |contents: &str| {
+        commit(&source, contents, contents.trim());
+        writer
+            .push_ref(
+                &GitRepository::open(&source).unwrap(),
+                "refs/heads/main",
+                RefChange::Update {
+                    source: "refs/heads/main",
+                    force: false,
+                },
+            )
+            .unwrap();
+    };
+    push("one\n");
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    reader
+        .fetch_into(&GitRepository::open(&destination).unwrap(), "origin")
+        .unwrap();
+
+    let floor_path = machine_state
+        .join(&key.repository_root)
+        .join("continuity.json");
+    let mut floor = read_json(&floor_path);
+    floor["format_version"] = 2.into();
+    floor.as_object_mut().unwrap().remove("floor_id");
+    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
+    let progress_path = destination
+        .join(".git/git-remote-e2ee")
+        .join(&key.repository_root)
+        .join("progress.json");
+    let mut progress = read_json(&progress_path);
+    progress["format_version"] = 2.into();
+    progress.as_object_mut().unwrap().remove("binding");
+    fs::write(
+        &progress_path,
+        serde_json::to_vec_pretty(&progress).unwrap(),
+    )
+    .unwrap();
+
+    push("two\n");
+    reader
+        .fetch_into(&GitRepository::open(&destination).unwrap(), "origin")
+        .unwrap();
+
+    let floor = read_json(&floor_path);
+    let progress = read_json(&progress_path);
+    assert_eq!(floor["format_version"], 3);
+    assert_eq!(floor["generation"], 2);
+    assert_eq!(progress["format_version"], 3);
+    assert_binding(&progress, &floor);
+}

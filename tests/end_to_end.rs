@@ -2334,13 +2334,11 @@ fn recover_never_overrides_authenticated_rollback() {
         .compare_and_swap_head(Some(&repository.current_manifest().unwrap().0), &first)
         .unwrap();
 
-    let error = repository
+    let report = repository
         .recover(&GitRepository::open(&returning).unwrap())
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("continuity floor does not match this checkout"),
-        "{error:#}"
-    );
+        .unwrap();
+    assert_eq!(report.classification, RecoveryClass::Discontinuous);
+    assert!(report.blocked_reason.unwrap().contains("forbidden"));
     assert_eq!(
         storage.read_head().unwrap().as_deref(),
         Some(first.as_str())

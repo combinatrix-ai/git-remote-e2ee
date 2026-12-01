@@ -110,7 +110,17 @@ fn run_worker() {
     let storage = GitStorage::open_trusted_local(carrier.to_str().unwrap()).unwrap();
     let repository = EncryptedRepository::new(storage, key, run_root.join("state"));
     repository.initialize("owner").unwrap();
-    let source = GitRepository::open(&root.join("source")).unwrap();
+    // Each run acts as a separate machine, so it needs its own checkout: a
+    // checkout stays bound to the machine floor that first authenticated it.
+    let checkout = run_root.join("source");
+    let cloned = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(root.join("source"))
+        .arg(&checkout)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success());
+    let source = GitRepository::open(&checkout).unwrap();
     repository
         .push_ref(
             &source,
