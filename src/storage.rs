@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -261,6 +262,14 @@ pub trait Storage {
     /// whether the head may have changed. Backends that read live need not.
     fn refresh(&self) -> Result<bool> {
         Ok(false)
+    }
+
+    fn refresh_for_recovery(&self) -> Result<bool> {
+        self.refresh()
+    }
+
+    fn sync_head_parent_before_floor_advance(&self, _retry_manifest_id: &str) -> Result<()> {
+        Ok(())
     }
 
     fn prepare_publication_resolution(&self, _attempt: &AmbiguousPublication) -> Result<()> {
@@ -658,6 +667,18 @@ impl Storage for FilesystemStorage {
         Ok(())
     }
 
+    fn sync_head_parent_before_floor_advance(&self, retry_manifest_id: &str) -> Result<()> {
+        (|| {
+            publication_failpoint("directory-floor-sync").map_err(std::io::Error::other)?;
+            crate::persist::sync_directory(&self.root)
+        })()
+        .with_context(|| {
+            format!(
+                "flushing the storage HEAD directory before pinning manifest {retry_manifest_id}; retry with git-e2ee verify <target> --expect {retry_manifest_id}"
+            )
+        })
+    }
+
     fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> Result<()> {
         self.publish_head(expected, next)
             .map(|publication| warn_direct_publication_warnings(next, &publication))
@@ -689,14 +710,10 @@ impl Storage for FilesystemStorage {
 
         crate::persist::replace_head_durably(&self.root, format!("{next}\n").as_bytes()).map_err(
             |error| match error {
-                crate::persist::ReplaceError::Unacknowledged { phase, .. } => {
-                    let attempt = AmbiguousPublication::new(next, expected, error.into());
+                crate::persist::ReplaceError::Unacknowledged { .. } => {
                     HeadPublicationFailure::Ambiguous(
-                        if phase == crate::persist::UnacknowledgedPhase::ParentDirectorySync {
-                            attempt.require_parent_directory_sync()
-                        } else {
-                            attempt
-                        },
+                        AmbiguousPublication::new(next, expected, error.into())
+                            .require_parent_directory_sync(),
                     )
                 }
                 error => HeadPublicationFailure::Rejected(error.into()),
@@ -877,6 +894,7 @@ pub struct GitStorage {
     /// starting a second storage beside it.
     format_4_branch: bool,
     state: Mutex<GitStorageState>,
+    poisoned: AtomicBool,
     manifest_listings: Mutex<Option<CarrierListingCache>>,
     pack_listings: Mutex<Option<CarrierListingCache>>,
 }
@@ -1231,7 +1249,7 @@ impl GitStorage {
             && branch != FORMAT_4_BRANCH
             && remote_has_branch(&cache.path, remote, FORMAT_4_BRANCH, trusted_local)?;
         if let Some(commit) = &base_commit {
-            read_carrier_root_files_at(&cache.path, commit)?;
+            read_carrier_format_at(&cache.path, commit)?;
         }
         drop(cache);
 
@@ -1243,6 +1261,7 @@ impl GitStorage {
             trusted_local,
             format_4_branch,
             state: Mutex::new(GitStorageState { base_commit }),
+            poisoned: AtomicBool::new(false),
             manifest_listings: Mutex::new(None),
             pack_listings: Mutex::new(None),
         })
@@ -1250,6 +1269,13 @@ impl GitStorage {
 
     fn root(&self) -> &Path {
         self.checkout.path()
+    }
+
+    fn ensure_checkout_healthy(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            bail!("carrier checkout is untrusted after a failed restore; refresh it before reading")
+        }
+        Ok(())
     }
 
     fn object_directory(&self, kind: ObjectKind, id: &str) -> Result<PathBuf> {
@@ -1349,6 +1375,14 @@ impl GitStorage {
     }
 
     fn refresh_from_remote(&self) -> Result<bool> {
+        self.refresh_from_remote_with_invalid_head(false)
+    }
+
+    fn refresh_from_remote_for_recovery(&self) -> Result<bool> {
+        self.refresh_from_remote_with_invalid_head(true)
+    }
+
+    fn refresh_from_remote_with_invalid_head(&self, allow_invalid_head: bool) -> Result<bool> {
         let mut state = self
             .state
             .lock()
@@ -1357,10 +1391,18 @@ impl GitStorage {
         let mut cache = CarrierCache::lock(&self.remote, &self.branch)?;
         let remote_tip = cache.refresh(&self.remote, &self.branch, self.trusted_local)?;
         if let Some(commit) = &remote_tip {
-            read_carrier_root_files_at(&cache.path, commit)?;
+            if allow_invalid_head {
+                read_carrier_format_at(&cache.path, commit)?;
+            } else {
+                read_carrier_root_files_at(&cache.path, commit)?;
+            }
         }
-        self.restore_checkout(&remote_tip)?;
+        if let Err(error) = self.restore_checkout(&remote_tip) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(error).context("restore carrier checkout to the fetched remote state");
+        }
         state.base_commit = remote_tip.clone();
+        self.poisoned.store(false, Ordering::Release);
         Ok(remote_tip != previous_tip)
     }
 
@@ -1610,7 +1652,10 @@ impl GitStorage {
                 .and_then(|()| self.restore_checkout(base_commit));
             return Err(match restore {
                 Ok(()) => error,
-                Err(restore) => error.add_restore_failure(restore),
+                Err(restore) => {
+                    self.poisoned.store(true, Ordering::Release);
+                    error.add_restore_failure(restore)
+                }
             });
         }
         result
@@ -1770,6 +1815,7 @@ impl GitStorage {
 
 impl Storage for GitStorage {
     fn begin_object(&self, kind: ObjectKind) -> Result<Box<dyn ObjectStage>> {
+        self.ensure_checkout_healthy()?;
         let mut random = [0_u8; 8];
         OsRng.fill_bytes(&mut random);
         let staging = self.root().join(format!(".stage-{}", hex::encode(random)));
@@ -1789,6 +1835,7 @@ impl Storage for GitStorage {
     }
 
     fn open_object(&self, kind: ObjectKind, id: &str) -> Result<Box<dyn Read + Send>> {
+        self.ensure_checkout_healthy()?;
         let directory = self.object_directory(kind, id)?;
         // Restoring a failed publication can leave empty directories while the committed tree still has the object.
         let has_local_chunks = if directory.exists() {
@@ -1822,6 +1869,17 @@ impl Storage for GitStorage {
     }
 
     fn read_head(&self) -> Result<Option<String>> {
+        self.ensure_checkout_healthy()?;
+        let base_commit = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?
+            .base_commit
+            .clone();
+        if let Some(commit) = base_commit {
+            let git_dir = GitRepository::owned_work_tree(self.root()).git_dir();
+            read_carrier_root_files_at(&git_dir, &commit)?;
+        }
         // `open` refreshed the remote before constructing this checkout; CAS
         // refreshes again before trusting this snapshot for a write.
         self.local_head()
@@ -1829,6 +1887,10 @@ impl Storage for GitStorage {
 
     fn refresh(&self) -> Result<bool> {
         self.refresh_from_remote()
+    }
+
+    fn refresh_for_recovery(&self) -> Result<bool> {
+        self.refresh_from_remote_for_recovery()
     }
 
     fn prepare_publication_resolution(&self, attempt: &AmbiguousPublication) -> Result<()> {
@@ -1847,6 +1909,9 @@ impl Storage for GitStorage {
     }
 
     fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        if let Err(error) = self.ensure_checkout_healthy() {
+            return Err(HeadPublicationFailure::Rejected(error));
+        }
         validate_id(next)?;
         let mut state = self
             .state
@@ -1895,7 +1960,31 @@ impl Storage for GitStorage {
     }
 
     fn observe_head(&self) -> Result<HeadObservation> {
-        let head = self.local_stored_head()?;
+        self.ensure_checkout_healthy()?;
+        self.check_format()?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?;
+        let (format, head) = match state.base_commit.as_deref() {
+            Some(commit) => {
+                let git_dir = GitRepository::owned_work_tree(self.root()).git_dir();
+                (
+                    read_carrier_format_at(&git_dir, commit)?,
+                    read_carrier_file_at(&git_dir, commit, "HEAD", MAX_HEAD_BYTES)?,
+                )
+            }
+            None => (Bounded::Absent, Bounded::Absent),
+        };
+        check_storage_format(
+            &self.location,
+            match &format {
+                Bounded::Within(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            !matches!(&head, Bounded::Absent),
+        )?;
+        let head = StoredHead::from_bounded(head);
         Ok(HeadObservation {
             head_id: head.as_ref().and_then(StoredHead::head_id),
             head,
@@ -1908,6 +1997,7 @@ impl Storage for GitStorage {
         max_manifest_bytes: u64,
         max_candidates: usize,
     ) -> Result<Option<RecoveryHistory>> {
+        self.ensure_checkout_healthy()?;
         let commits = self.commit_history(max_commits)?;
         if commits.len() > max_commits {
             bail!(BudgetExhausted(
@@ -2628,12 +2718,17 @@ fn read_carrier_file_at(cache: &Path, commit: &str, name: &str, max_bytes: u64) 
     Ok(Bounded::Within(content))
 }
 
-fn read_carrier_root_files_at(cache: &Path, commit: &str) -> Result<(Bounded, Bounded)> {
+fn read_carrier_format_at(cache: &Path, commit: &str) -> Result<Bounded> {
     let format = read_carrier_file_at(cache, commit, "FORMAT", MAX_STORAGE_FORMAT_BYTES)?;
-    let head = read_carrier_file_at(cache, commit, "HEAD", MAX_HEAD_BYTES)?;
     if matches!(&format, Bounded::Oversized | Bounded::NotRegular) {
         bail!("carrier FORMAT is not a small regular file")
     }
+    Ok(format)
+}
+
+fn read_carrier_root_files_at(cache: &Path, commit: &str) -> Result<(Bounded, Bounded)> {
+    let format = read_carrier_format_at(cache, commit)?;
+    let head = read_carrier_file_at(cache, commit, "HEAD", MAX_HEAD_BYTES)?;
     if matches!(&head, Bounded::Oversized | Bounded::NotRegular) {
         bail!("carrier HEAD is not a small regular file")
     }
@@ -3447,6 +3542,7 @@ mod tests {
             trusted_local: false,
             format_4_branch: false,
             state: Mutex::new(GitStorageState { base_commit: None }),
+            poisoned: AtomicBool::new(false),
             manifest_listings: Mutex::new(None),
             pack_listings: Mutex::new(None),
         };
@@ -3499,6 +3595,7 @@ mod tests {
             state: Mutex::new(GitStorageState {
                 base_commit: Some(commit.clone()),
             }),
+            poisoned: AtomicBool::new(false),
             manifest_listings: Mutex::new(None),
             pack_listings: Mutex::new(None),
         };

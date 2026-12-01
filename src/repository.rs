@@ -1687,6 +1687,8 @@ impl<S: Storage> EncryptedRepository<S> {
 
         let head = chain.first().context("manifest chain is empty")?;
         let manifest = head.manifest.clone();
+        self.storage
+            .sync_head_parent_before_floor_advance(expected_id)?;
         floor.upgrade()?;
         floor.advance(ContinuityFloor::at(
             &head.id,
@@ -1780,7 +1782,7 @@ impl<S: Storage> EncryptedRepository<S> {
 
     fn recover_inner(&self, repo: &GitRepository) -> Result<RecoveryReport> {
         let floor_guard = self.lock_floor()?;
-        self.storage.refresh()?;
+        self.storage.refresh_for_recovery()?;
         let checkout = self.open_checkout(repo)?;
         let (mut checkout_progress, progress_exists) = checkout.read_with_presence()?;
         let local_floor = floor_guard.read()?;
@@ -1856,6 +1858,8 @@ impl<S: Storage> EncryptedRepository<S> {
                                 self.validate_checkout_binding(&chain, binding)?;
                             }
                             let head = chain.first().context("manifest chain is empty")?;
+                            self.storage
+                                .sync_head_parent_before_floor_advance(&head.id)?;
                             floor_guard.upgrade()?;
                             floor_guard.advance(ContinuityFloor::at(
                                 &head.id,
