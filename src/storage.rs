@@ -1558,10 +1558,17 @@ impl GitStorage {
         )?;
         drop(commit_timer);
         let push_timer = trace::Span::new("carrier_git_push");
+        let target_ref = format!("refs/heads/{}", self.branch);
         let mut child = GitRepository::owned_work_tree(self.root())
             .transport(self.trusted_local)
-            .args(["push", "--quiet", "--no-verify", self.remote.as_str()])
-            .arg(format!("HEAD:refs/heads/{}", self.branch))
+            .args([
+                "push",
+                "--quiet",
+                "--porcelain",
+                "--no-verify",
+                self.remote.as_str(),
+            ])
+            .arg(format!("{target_ref}:{target_ref}"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -1611,6 +1618,7 @@ impl GitStorage {
             if observed_head.as_deref() != Some(next) {
                 return Err(classify_failed_carrier_push(
                     &push,
+                    &target_ref,
                     expected.as_deref(),
                     next,
                     observed_head,
@@ -2545,12 +2553,13 @@ fn carrier_head_confirms_publication(
 
 fn classify_failed_carrier_push(
     push: &std::process::Output,
+    target_ref: &str,
     expected: Option<&str>,
     candidate: &str,
     observed_head: Option<String>,
 ) -> HeadPublicationFailure {
     let push_error = anyhow::anyhow!("git push carrier branch failed ({})", push.status);
-    if is_explicit_non_fast_forward(push)
+    if is_explicit_non_fast_forward_for_target(push, target_ref)
         && observed_head
             .as_deref()
             .is_some_and(|actual| actual != candidate && expected != Some(actual))
@@ -2568,10 +2577,23 @@ fn classify_failed_carrier_push(
     )))
 }
 
-fn is_explicit_non_fast_forward(push: &std::process::Output) -> bool {
-    let mut output = String::from_utf8_lossy(&push.stdout).to_ascii_lowercase();
-    output.push_str(&String::from_utf8_lossy(&push.stderr).to_ascii_lowercase());
-    output.contains("non-fast-forward") || output.contains("fetch first")
+fn is_explicit_non_fast_forward_for_target(push: &std::process::Output, target_ref: &str) -> bool {
+    let expected_refspec = format!("{target_ref}:{target_ref}");
+    push.stdout.split(|byte| *byte == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(fields) = line.strip_prefix(b"!\t") else {
+            return false;
+        };
+        let Some(separator) = fields.iter().position(|byte| *byte == b'\t') else {
+            return false;
+        };
+        let (refspec, status) = (&fields[..separator], &fields[separator + 1..]);
+        refspec == expected_refspec.as_bytes()
+            && matches!(
+                status,
+                b"[rejected] (fetch first)" | b"[rejected] (non-fast-forward)"
+            )
+    })
 }
 
 fn cache_transport_output(
@@ -2907,7 +2929,12 @@ mod tests {
         run_test_git(&stale, &["commit", "--quiet", "-am", "stale publication"]);
         let rejected_push = GitRepository::owned_work_tree(&stale)
             .git()
-            .args(["push", "origin", "main"])
+            .args([
+                "push",
+                "--porcelain",
+                "origin",
+                "refs/heads/main:refs/heads/main",
+            ])
             .output()
             .unwrap();
         assert!(!rejected_push.status.success());
@@ -2924,6 +2951,7 @@ mod tests {
 
         match classify_failed_carrier_push(
             &rejected_push,
+            "refs/heads/main",
             Some(&expected),
             &candidate,
             Some(actual),
@@ -2935,6 +2963,43 @@ mod tests {
             }
             HeadPublicationFailure::Unknown(error) => {
                 panic!("non-fast-forward rejection became unknown: {error:#}")
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_push_with_another_device_head_remains_unknown() {
+        let mut push = std::process::Command::new("git")
+            .args(["status", "--definitely-invalid"])
+            .output()
+            .unwrap();
+        assert!(!push.status.success());
+        push.stdout = b"!\trefs/heads/other:refs/heads/other\t[rejected] (fetch first)\n".to_vec();
+        push.stderr = b"fatal: fetch first after interrupted push\n".to_vec();
+        let expected = object_id(b"expected manifest");
+        let candidate = object_id(b"candidate manifest");
+        let other_device_head = object_id(b"other device manifest");
+
+        match classify_failed_carrier_push(
+            &push,
+            "refs/heads/main",
+            Some(&expected),
+            &candidate,
+            Some(other_device_head),
+        ) {
+            HeadPublicationFailure::Unknown(error) => {
+                let recovery = crate::error::RevocationRecoveryNeeded::generic(
+                    candidate.clone(),
+                    crate::error::RevocationRecoveryKind::PublicationUnknown,
+                    error,
+                );
+                assert!(recovery.message.contains(&candidate));
+                assert!(recovery.message.contains(&format!(
+                    "run: git-e2ee verify <target> --expect {candidate}"
+                )));
+            }
+            HeadPublicationFailure::Rejected(error) => {
+                panic!("interrupted push was reported as a conflict: {error:#}")
             }
         }
     }
