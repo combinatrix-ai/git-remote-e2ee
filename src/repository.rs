@@ -1093,6 +1093,7 @@ impl<S: Storage> EncryptedRepository<S> {
     pub fn bootstrap_into(&self, repo: &GitRepository, remote_name: &str) -> Result<Manifest> {
         repo.ensure_no_promisor()?;
         let floor = self.lock_floor()?;
+        self.storage.refresh()?;
         let checkout = self.open_checkout(repo)?;
         let (mut progress, progress_exists) = checkout.read_with_presence()?;
         let chain = self.checkout_chain(&floor, &checkout, &mut progress, progress_exists, true)?;
@@ -1355,6 +1356,7 @@ impl<S: Storage> EncryptedRepository<S> {
 
     fn recover_inner(&self, repo: &GitRepository) -> Result<RecoveryReport> {
         let floor_guard = self.lock_floor()?;
+        self.storage.refresh()?;
         let checkout = self.open_checkout(repo)?;
         let (mut checkout_progress, progress_exists) = checkout.read_with_presence()?;
         let local_floor = floor_guard.read()?;

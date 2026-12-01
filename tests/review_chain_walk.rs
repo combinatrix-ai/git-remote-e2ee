@@ -6,8 +6,8 @@ use std::process::Command;
 
 use git_remote_e2ee::crypto::KeyFile;
 use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{EncryptedRepository, RefChange};
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_remote_e2ee::repository::{EncryptedRepository, RecoveryClass, RefChange};
+use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 use support::PushRef;
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -41,7 +41,7 @@ fn commit(repo: &Path, contents: &str, message: &str) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-fn publish(writer: &EncryptedRepository<FilesystemStorage>, source: &Path) {
+fn publish<S: Storage>(writer: &EncryptedRepository<S>, source: &Path) {
     writer
         .push_ref(
             &GitRepository::open(source).unwrap(),
@@ -52,6 +52,35 @@ fn publish(writer: &EncryptedRepository<FilesystemStorage>, source: &Path) {
             },
         )
         .unwrap();
+}
+
+fn git_bare(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg(format!("--git-dir={}", repo.display()))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?}: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn initialize_bare_git(repo: &Path) {
+    let output = Command::new("git")
+        .args(["init", "--bare", "-q"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git init --bare: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -120,4 +149,67 @@ fn anchored_budget_exhaustion_preserves_pin_and_names_bootstrap() {
         git(&destination, &["rev-parse", "refs/remotes/origin/main"]),
         last_commit
     );
+}
+
+#[test]
+fn recover_and_bootstrap_refresh_after_floor_lock() {
+    let temporary = tempfile::tempdir().unwrap();
+    let carrier = temporary.path().join("carrier.git");
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let state_dir = temporary.path().join("machine-state");
+    let cache_dir = temporary.path().join("carrier-cache");
+    unsafe { std::env::set_var("GIT_REMOTE_E2EE_CACHE_DIR", &cache_dir) };
+    initialize_bare_git(&carrier);
+    initialize_git(&source);
+    initialize_git(&destination);
+
+    let key = KeyFile::generate();
+    let location = carrier.to_str().unwrap();
+    let writer = EncryptedRepository::new(
+        GitStorage::open_trusted_local(location).unwrap(),
+        key.clone(),
+        &state_dir,
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    publish(&writer, &source);
+
+    let stale = EncryptedRepository::new(
+        GitStorage::open_trusted_local(location).unwrap(),
+        key,
+        &state_dir,
+    );
+    let destination_repo = GitRepository::open(&destination).unwrap();
+
+    commit(&source, "generation two\n", "second");
+    publish(&writer, &source);
+    let report = stale.recover(&destination_repo).unwrap();
+    assert_eq!(report.classification, RecoveryClass::Valid);
+    assert_eq!(report.floor_generation, Some(2));
+
+    let generation_two_carrier_head = git_bare(&carrier, &["rev-parse", "refs/heads/main"]);
+    let third_commit = commit(&source, "generation three\n", "third");
+    publish(&writer, &source);
+    let manifest = stale.bootstrap_into(&destination_repo, "origin").unwrap();
+    assert_eq!(manifest.generation, 3);
+    assert_eq!(
+        git(&destination, &["rev-parse", "refs/remotes/origin/main"]),
+        third_commit
+    );
+
+    git_bare(
+        &carrier,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            &generation_two_carrier_head,
+        ],
+    );
+    let rolled_back = stale.recover(&destination_repo).unwrap();
+    assert_eq!(rolled_back.classification, RecoveryClass::Discontinuous);
+    let error = stale
+        .bootstrap_into(&destination_repo, "origin")
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("rolled back"));
 }
