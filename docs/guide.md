@@ -75,6 +75,9 @@ Moving or renaming the key file, renaming a Git remote, or adding a second
 remote or clone for the same repository keeps the floor. Every remote for one
 repository root shares it, so a mirror that lags behind the newest state you
 have seen is reported as rolled back. Back up that file together with the key.
+An existing checkout whose progress remains but floor is missing or has a
+different identity stops instead of establishing a new floor. Restore the
+correct `XDG_STATE_HOME` or a floor backup before continuing.
 
 Each clone also records its own import progress under
 `.git/git-remote-e2ee/<repository-root>/`. That is a cache of work already

@@ -261,7 +261,8 @@ fn anchorless_floor_from_an_earlier_release_is_checked_and_upgraded() {
     repository.list_devices().unwrap();
     let upgraded: serde_json::Value =
         serde_json::from_slice(&fs::read(&floor_path).unwrap()).unwrap();
-    assert_eq!(upgraded["format_version"], 2);
+    assert_eq!(upgraded["format_version"], 3);
+    assert_eq!(upgraded["floor_id"].as_str().unwrap().len(), 32);
     assert_eq!(upgraded["head_id"], current["head_id"]);
     assert!(upgraded["anchor_manifest"].is_object());
     assert!(upgraded["anchor_policy"].is_array());
@@ -1920,6 +1921,16 @@ fn rejects_same_generation_manifest_fork_after_fetch_pins_history() {
         .fetch_into(&GitRepository::open(&destination).unwrap(), "encrypted")
         .unwrap();
 
+    let fork_source = temporary.path().join("fork-source");
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            fork_source.to_str().unwrap(),
+        ],
+    );
     let fork = EncryptedRepository::new(
         FilesystemStorage::new(&fork_path),
         key,
@@ -1928,7 +1939,7 @@ fn rejects_same_generation_manifest_fork_after_fetch_pins_history() {
     fork.initialize("owner").unwrap();
     let fork_head = fork
         .push_ref(
-            &GitRepository::open(&source).unwrap(),
+            &GitRepository::open(&fork_source).unwrap(),
             "refs/heads/main",
             RefChange::Update {
                 source: "refs/heads/main",
@@ -2323,11 +2334,13 @@ fn recover_never_overrides_authenticated_rollback() {
         .compare_and_swap_head(Some(&repository.current_manifest().unwrap().0), &first)
         .unwrap();
 
-    let report = repository
+    let error = repository
         .recover(&GitRepository::open(&returning).unwrap())
-        .unwrap();
-    assert_eq!(report.classification, RecoveryClass::Discontinuous);
-    assert!(report.blocked_reason.unwrap().contains("forbidden"));
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("continuity floor does not match this checkout"),
+        "{error:#}"
+    );
     assert_eq!(
         storage.read_head().unwrap().as_deref(),
         Some(first.as_str())
@@ -2599,8 +2612,26 @@ fn deletion_and_tag_publication_race_with_exactly_one_cas_winner() {
         temporary.path().join("deleter-machine"),
     );
     let tagger = EncryptedRepository::new(storage, key, temporary.path().join("tagger-machine"));
-    let deletion_repo = source.clone();
-    let tag_repo = source.clone();
+    let deletion_repo = temporary.path().join("deletion-checkout");
+    let tag_repo = temporary.path().join("tag-checkout");
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            deletion_repo.to_str().unwrap(),
+        ],
+    );
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            tag_repo.to_str().unwrap(),
+        ],
+    );
     let deletion = thread::spawn(move || {
         deleter.push_ref(
             &GitRepository::open(&deletion_repo).unwrap(),
@@ -2878,7 +2909,16 @@ fn push_batch_that_loses_the_compare_and_swap_publishes_none_of_its_refs() {
     git(&source, &["branch", "feature"]);
     git(&source, &["tag", "-f", "v1"]);
 
-    let competitor_source = source.clone();
+    let competitor_source = temporary.path().join("competitor-source");
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            competitor_source.to_str().unwrap(),
+        ],
+    );
     let competitor = EncryptedRepository::new(
         FilesystemStorage::new(&remote_path),
         key.clone(),

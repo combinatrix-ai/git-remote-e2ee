@@ -430,6 +430,17 @@ fn native_git_fetch_rejects_same_generation_manifest_fork() {
     git(&source, &["push", "private", "main"], true);
     git(&destination, &["fetch", "private"], true);
 
+    let fork_source = temporary.path().join("fork-source");
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            fork_source.to_str().unwrap(),
+        ],
+        false,
+    );
     let fork = EncryptedRepository::new(
         FilesystemStorage::new(&fork_path),
         key,
@@ -438,7 +449,7 @@ fn native_git_fetch_rejects_same_generation_manifest_fork() {
     fork.initialize("owner").unwrap();
     let fork_head = fork
         .push_ref(
-            &GitRepository::open(&source).unwrap(),
+            &GitRepository::open(&fork_source).unwrap(),
             "refs/heads/main",
             RefChange::Update {
                 source: "refs/heads/main",

@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::Manifest;
 
-const FLOOR_FORMAT: u32 = 2;
+const FLOOR_FORMAT: u32 = 3;
+const ANCHORED_FLOOR_FORMAT: u32 = 2;
 /// Written by releases before the floor cached its authenticated anchor. Such
 /// a floor still pins the head, so the next operation authenticates the chain
 /// from genesis, checks that it reaches the pinned head, and rewrites the floor
@@ -45,6 +48,8 @@ pub fn default_state_dir() -> Result<PathBuf> {
 pub(crate) struct ContinuityFloor {
     format_version: u32,
     pub repository_root: String,
+    #[serde(default)]
+    pub floor_id: String,
     pub head_id: String,
     pub generation: u64,
     pub policy_generation: u64,
@@ -57,6 +62,7 @@ impl ContinuityFloor {
         Self {
             format_version: FLOOR_FORMAT,
             repository_root: manifest.repository_root.clone(),
+            floor_id: new_floor_id(),
             head_id: head_id.to_owned(),
             generation: manifest.generation,
             policy_generation: manifest.policy_generation,
@@ -103,7 +109,7 @@ impl FloorGuard {
     pub fn read(&self) -> Result<Option<ContinuityFloor>> {
         let floor: Option<ContinuityFloor> = read_json(&self.path)?;
         if let Some(floor) = &floor
-            && floor.format_version != FLOOR_FORMAT
+            && !matches!(floor.format_version, FLOOR_FORMAT | ANCHORED_FLOOR_FORMAT)
             && !(floor.format_version == ANCHORLESS_FLOOR_FORMAT
                 && floor.anchor_manifest.is_none()
                 && floor.anchor_policy.is_none())
@@ -113,15 +119,42 @@ impl FloorGuard {
                 floor.format_version
             )
         }
+        if let Some(floor) = &floor {
+            match floor.format_version {
+                FLOOR_FORMAT if !valid_floor_id(&floor.floor_id) => {
+                    bail!("continuity floor has an invalid floor identifier")
+                }
+                ANCHORED_FLOOR_FORMAT | ANCHORLESS_FLOOR_FORMAT if !floor.floor_id.is_empty() => {
+                    bail!("legacy continuity floor unexpectedly has a floor identifier")
+                }
+                _ => {}
+            }
+        }
         Ok(floor)
+    }
+
+    pub fn upgrade(&self) -> Result<Option<ContinuityFloor>> {
+        let Some(mut floor) = self.read()? else {
+            return Ok(None);
+        };
+        if floor.format_version == FLOOR_FORMAT {
+            return Ok(Some(floor));
+        }
+        floor.format_version = FLOOR_FORMAT;
+        floor.floor_id = new_floor_id();
+        self.write(&floor)?;
+        Ok(Some(floor))
     }
 
     /// Moves the floor to `next` unless it already stands at a later
     /// generation. A different head at the same generation is a fork.
-    pub fn advance(&self, next: ContinuityFloor) -> Result<()> {
+    pub fn advance(&self, mut next: ContinuityFloor) -> Result<()> {
         if let Some(previous) = self.read()? {
             if previous.repository_root != next.repository_root {
                 bail!("remote repository root changed")
+            }
+            if !previous.floor_id.is_empty() {
+                next.floor_id = previous.floor_id.clone();
             }
             if previous.generation > next.generation {
                 return Ok(());
@@ -136,6 +169,14 @@ impl FloorGuard {
                 return Ok(());
             }
         }
+        next.format_version = FLOOR_FORMAT;
+        if next.floor_id.is_empty() {
+            next.floor_id = new_floor_id();
+        }
+        self.write(&next)
+    }
+
+    fn write(&self, floor: &ContinuityFloor) -> Result<()> {
         #[cfg(unix)]
         {
             let directory = self
@@ -145,13 +186,27 @@ impl FloorGuard {
             crate::persist::replace_private_file_durably(
                 directory,
                 "continuity.json",
-                &serde_json::to_vec_pretty(&next)?,
+                &serde_json::to_vec_pretty(floor)?,
             )?;
             Ok(())
         }
         #[cfg(not(unix))]
-        write_json(&self.path, &next)
+        write_json(&self.path, floor)
     }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn new_floor_id() -> String {
+    let mut bytes = [0_u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn valid_floor_id(floor_id: &str) -> bool {
+    floor_id.len() == 32 && floor_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// An exclusive advisory lock on a stable sibling of `path`, which writers
@@ -252,6 +307,7 @@ pub(crate) fn testing_write_floor(
     guard.advance(ContinuityFloor {
         format_version: FLOOR_FORMAT,
         repository_root: repository_root.to_owned(),
+        floor_id: new_floor_id(),
         head_id: head_id.to_owned(),
         generation,
         policy_generation: 1,
