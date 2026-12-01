@@ -189,6 +189,10 @@ checks `FORMAT` first: no `HEAD` and no `FORMAT` means uninitialized; a
 git-remote-e2ee reads format 8`. `FORMAT` is unauthenticated and only selects
 that message; authenticity comes from the signed manifests.
 
+On a Git carrier, `HEAD` and `FORMAT` MUST each be regular files with tree mode
+`100644`. Mode `100755`, symlinks, trees, gitlinks, and other non-regular entries
+are rejected.
+
 A manifest object MUST be the exact byte encoding its writer produced: one
 JSON object with the members `header`, `sealed_header_ciphertext`, and
 `body_ciphertext` in that order and no insignificant whitespace. Readers MUST
