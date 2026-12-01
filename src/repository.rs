@@ -2312,6 +2312,17 @@ fn validate_checkout_progress_floor(
         ))
         .into());
     }
+    if !floor.needs_genesis_revalidation()
+        && let (Some(imported_generation), Some(upgraded_from_generation)) =
+            (progress.imported_generation, floor.upgraded_from_generation)
+        && upgraded_from_generation < imported_generation
+    {
+        return Err(CheckoutFloorMismatch(format!(
+            "format-2 checkout progress records imported generation {imported_generation}, but this floor was upgraded from generation {upgraded_from_generation}; delete this checkout's {} only to re-adopt it as a new checkout of this machine",
+            checkout.progress_path().display()
+        ))
+        .into());
+    }
     Ok(())
 }
 

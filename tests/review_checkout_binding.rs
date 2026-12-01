@@ -1076,6 +1076,123 @@ fn legacy_progress_refuses_format3_floor() {
 }
 
 #[test]
+fn legacy_progress_cannot_adopt_a_floor_upgraded_from_an_older_pin() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let other_checkout = temporary.path().join("other-checkout");
+    let storage = temporary.path().join("storage");
+    let first_snapshot = temporary.path().join("generation-one-storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    let first_commit = commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    copy_tree(&storage, &first_snapshot);
+
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    let checkout = GitRepository::open(&destination).unwrap();
+    reader.fetch_into(&checkout, "origin").unwrap();
+    let floor_path = machine_state
+        .join(&key.repository_root)
+        .join("continuity.json");
+    let mut floor_v2 = read_json(&floor_path);
+    floor_v2["format_version"] = 2.into();
+    floor_v2.as_object_mut().unwrap().remove("floor_id");
+
+    commit(&source, "generation two\n", "second");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    reader.fetch_into(&checkout, "origin").unwrap();
+    let progress_path = state_dir(&destination, &key.repository_root).join("progress.json");
+    let mut progress = read_json(&progress_path);
+    assert_eq!(progress["imported_generation"], 2);
+    progress["format_version"] = 2.into();
+    progress.as_object_mut().unwrap().remove("binding");
+    fs::write(
+        &progress_path,
+        serde_json::to_vec_pretty(&progress).unwrap(),
+    )
+    .unwrap();
+
+    fs::remove_dir_all(&storage).unwrap();
+    copy_tree(&first_snapshot, &storage);
+    fs::write(&floor_path, serde_json::to_vec_pretty(&floor_v2).unwrap()).unwrap();
+
+    git(
+        &source,
+        &["clone", "-q", ".", other_checkout.to_str().unwrap()],
+    );
+    git(&other_checkout, &["config", "user.name", "E2EE Test"]);
+    git(
+        &other_checkout,
+        &["config", "user.email", "e2ee-test@example.invalid"],
+    );
+    git(
+        &other_checkout,
+        &["checkout", "-q", "-B", "main", &first_commit],
+    );
+    let other_writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    for (contents, message) in [
+        ("alternate generation two\n", "alternate second"),
+        ("alternate generation three\n", "alternate third"),
+    ] {
+        commit(&other_checkout, contents, message);
+        other_writer
+            .push_ref(
+                &GitRepository::open(&other_checkout).unwrap(),
+                "refs/heads/main",
+                RefChange::Update {
+                    source: "refs/heads/main",
+                    force: true,
+                },
+            )
+            .unwrap();
+    }
+
+    let error = reader.fetch_into(&checkout, "origin").unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("upgraded from generation 1"), "{message}");
+    assert!(
+        message.contains(&progress_path.display().to_string()),
+        "{message}"
+    );
+    assert_eq!(read_json(&floor_path)["generation"], 3);
+}
+
+#[test]
 fn interrupted_legacy_migration_resumes_from_upgrade_record() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
