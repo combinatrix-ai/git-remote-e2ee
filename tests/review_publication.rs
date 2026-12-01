@@ -36,6 +36,10 @@ struct RevokeResult {
     stale_verify_exit_code: Option<i32>,
     stale_verify_stderr: String,
     floor_after_stale_verify: String,
+    packless_verify_exit_code: Option<i32>,
+    packless_verify_stderr: String,
+    floor_after_packless_verify: String,
+    binding_after_packless_verify: String,
     current_verify_exit_code: Option<i32>,
     current_verify_stdout: String,
     floor_head: String,
@@ -69,6 +73,12 @@ struct CliBookkeepingResult {
 struct DirectoryPublicationResult {
     manifest_id: String,
     storage_head: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExpectedVerifyResult {
+    outcome: String,
+    full_check_outcome: String,
 }
 
 struct PushSetup {
@@ -241,12 +251,16 @@ fn run_revoke_worker() {
     let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
     fs::create_dir_all(&root).unwrap();
     let setup = setup_push(&root);
+    let first_push = push(&setup, true);
+    assert_eq!(first_push.status.code(), Some(0));
     let owner = KeyFile::read(&setup.key_path).unwrap();
     let repository = EncryptedRepository::new(
         GitStorage::open_trusted_local(setup.carrier.to_str().unwrap()).unwrap(),
         owner.clone(),
         setup.state_home.join("git-e2ee"),
     );
+    let first_published_manifest = repository.verify_ciphertext().unwrap();
+    let old_pack_id = first_published_manifest.new_packs[0].id.clone();
     let reader = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
     let reader_id = reader.device_id().unwrap();
     repository
@@ -322,6 +336,36 @@ fn run_revoke_worker() {
             &old_carrier_tip,
         ],
     );
+    let packless_carrier_tip = remove_carrier_pack(&setup, &old_pack_id);
+    let packless_verify = verify_expected(&setup, &after);
+    let floor_after_packless_verify = serde_json::from_slice::<serde_json::Value>(
+        &fs::read(&floor_path).unwrap(),
+    )
+    .unwrap()["head_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let progress_path = setup
+        .source
+        .join(".git/git-remote-e2ee")
+        .join(&repository_root)
+        .join("progress.json");
+    let binding_after_packless_verify = fs::read(&progress_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|progress| progress["binding"]["head_id"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    git(
+        &root,
+        &[
+            "--git-dir",
+            setup.carrier.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/main",
+            &published_carrier_tip,
+            &packless_carrier_tip,
+        ],
+    );
     let current_verify = verify_expected(&setup, &after);
     let floor =
         serde_json::from_slice::<serde_json::Value>(&fs::read(&floor_path).unwrap()).unwrap();
@@ -346,6 +390,10 @@ fn run_revoke_worker() {
             stale_verify_exit_code: stale_verify.status.code(),
             stale_verify_stderr: String::from_utf8_lossy(&stale_verify.stderr).into_owned(),
             floor_after_stale_verify,
+            packless_verify_exit_code: packless_verify.status.code(),
+            packless_verify_stderr: String::from_utf8_lossy(&packless_verify.stderr).into_owned(),
+            floor_after_packless_verify,
+            binding_after_packless_verify,
             current_verify_exit_code: current_verify.status.code(),
             current_verify_stdout: String::from_utf8_lossy(&current_verify.stdout).into_owned(),
             floor_head: floor["head_id"].as_str().unwrap().to_owned(),
@@ -354,6 +402,31 @@ fn run_revoke_worker() {
         .unwrap(),
     )
     .unwrap();
+}
+
+fn remove_carrier_pack(setup: &PushSetup, pack_id: &str) -> String {
+    let worktree = setup.root.join("carrier-packless-worktree");
+    git(
+        &setup.root,
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            "main",
+            setup.carrier.to_str().unwrap(),
+            worktree.to_str().unwrap(),
+        ],
+    );
+    git(&worktree, &["config", "user.name", "Publication Test"]);
+    git(
+        &worktree,
+        &["config", "user.email", "publication@example.invalid"],
+    );
+    let object_path = format!("packs/{}/{pack_id}", &pack_id[..2]);
+    git(&worktree, &["rm", "--quiet", "-r", "--", &object_path]);
+    git(&worktree, &["commit", "--quiet", "-m", "remove older pack"]);
+    git(&worktree, &["push", "--quiet", "origin", "main"]);
+    git(&worktree, &["rev-parse", "HEAD"])
 }
 
 fn prepare_revoke_fixture(root: &Path) -> (PushSetup, String) {
@@ -577,6 +650,64 @@ fn run_directory_lock_release_worker() {
     .unwrap();
 }
 
+fn run_expected_verify_budget_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let setup = setup_push(&root);
+    let push = push(&setup, true);
+    assert_eq!(push.status.code(), Some(0));
+    let owner = KeyFile::read(&setup.key_path).unwrap();
+    let repository = EncryptedRepository::new_with_recovery_byte_budget(
+        GitStorage::open_trusted_local(setup.carrier.to_str().unwrap()).unwrap(),
+        owner,
+        setup.state_home.join("git-e2ee"),
+        1,
+    );
+    let outcome = match repository.verify_ciphertext_expect(&setup.genesis) {
+        Ok(_) => "success".to_owned(),
+        Err(error) => format!("{error:#}"),
+    };
+    let full_check_outcome =
+        match repository.verify_ciphertext_expect_with_full_check(&setup.genesis, true) {
+            Ok(_) => "success".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&ExpectedVerifyResult {
+            outcome,
+            full_check_outcome,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_expected_verify_ancestor_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let setup = setup_push(&root);
+    let push = push(&setup, true);
+    assert_eq!(push.status.code(), Some(0));
+    let owner = KeyFile::read(&setup.key_path).unwrap();
+    let repository = EncryptedRepository::new(
+        GitStorage::open_trusted_local(setup.carrier.to_str().unwrap()).unwrap(),
+        owner,
+        setup.state_home.join("git-e2ee"),
+    );
+    let outcome = match repository.verify_ciphertext_expect(&setup.genesis) {
+        Ok(_) => "success".to_owned(),
+        Err(error) => format!("{error:#}"),
+    };
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&ExpectedVerifyResult {
+            outcome,
+            full_check_outcome: String::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn confirmed_publish_survives_local_bookkeeping_failure() {
     if env::var_os(WORKER_ENV).is_some() {
@@ -749,6 +880,14 @@ fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
         result.stale_verify_stderr
     );
     assert_eq!(result.floor_after_stale_verify, result.before);
+    assert_ne!(result.packless_verify_exit_code, Some(0));
+    assert!(
+        result.packless_verify_stderr.contains("unavailable"),
+        "{}",
+        result.packless_verify_stderr
+    );
+    assert_eq!(result.floor_after_packless_verify, result.after);
+    assert_eq!(result.binding_after_packless_verify, result.after);
     assert_eq!(result.current_verify_exit_code, Some(0));
     assert!(
         result.current_verify_stdout.contains("verified generation"),
@@ -989,4 +1128,57 @@ fn retry_after_bookkeeping_failure_converges() {
     assert_eq!(result.retry_exit_code, Some(0), "{}", result.retry_stderr);
     assert_ne!(result.before, result.after);
     assert_eq!(result.after, result.after_retry, "retry published twice");
+}
+
+#[test]
+fn expected_verification_keeps_the_default_traversal_budget() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_expected_verify_budget_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "expected_verification_keeps_the_default_traversal_budget",
+        temporary.path(),
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: ExpectedVerifyResult = load_result(temporary.path());
+    assert!(
+        result
+            .outcome
+            .contains("manifest chain byte budget exhausted"),
+        "{}",
+        result.outcome
+    );
+    assert_eq!(result.full_check_outcome, "success");
+}
+
+#[test]
+fn expected_verification_finds_an_ancestor_older_than_the_floor() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_expected_verify_ancestor_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "expected_verification_finds_an_ancestor_older_than_the_floor",
+        temporary.path(),
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: ExpectedVerifyResult = load_result(temporary.path());
+    assert_eq!(result.outcome, "success", "{}", result.outcome);
 }

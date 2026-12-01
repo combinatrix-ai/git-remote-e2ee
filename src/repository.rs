@@ -414,9 +414,17 @@ impl<S: Storage> EncryptedRepository<S> {
     /// floor after this storage view was opened, so a view that fails the
     /// floor is refreshed once before the failure counts as a rollback.
     fn pinned_chain(&self, floor: &FloorGuard) -> Result<Vec<OpenedState>> {
+        self.pinned_chain_with_full_check(floor, false)
+    }
+
+    fn pinned_chain_with_full_check(
+        &self,
+        floor: &FloorGuard,
+        full_check: bool,
+    ) -> Result<Vec<OpenedState>> {
         let pinned = floor.read()?;
-        let chain = self.read_current_chain(pinned.as_ref(), false)?;
-        let chain = self.validate_current_chain(chain, pinned.as_ref(), false)?;
+        let chain = self.read_current_chain(pinned.as_ref(), full_check)?;
+        let chain = self.validate_current_chain(chain, pinned.as_ref(), full_check)?;
         let head = chain.first().context("manifest chain is empty")?;
         floor.upgrade()?;
         floor.advance(ContinuityFloor::at(
@@ -1378,19 +1386,39 @@ impl<S: Storage> EncryptedRepository<S> {
     /// authenticates every pack's ciphertext. It never hands plaintext to
     /// Git, so it does not prove the packs are valid Git packs.
     pub fn verify_ciphertext(&self) -> Result<Manifest> {
+        self.verify_ciphertext_with_full_check(false)
+    }
+
+    pub fn verify_ciphertext_with_full_check(&self, full_check: bool) -> Result<Manifest> {
         let floor = self.lock_floor()?;
-        let chain = self.pinned_chain(&floor)?;
+        let chain = self.pinned_chain_with_full_check(&floor, full_check)?;
         self.verify_authenticated_ciphertext(&chain)
     }
 
     pub fn verify_ciphertext_in_checkout(&self, repo: &GitRepository) -> Result<Manifest> {
+        self.verify_ciphertext_in_checkout_with_full_check(repo, false)
+    }
+
+    pub fn verify_ciphertext_in_checkout_with_full_check(
+        &self,
+        repo: &GitRepository,
+        full_check: bool,
+    ) -> Result<Manifest> {
         let floor = self.lock_floor()?;
-        let (_checkout, _, chain) = self.checkout_chain_for(&floor, repo, false)?;
+        let (_checkout, _, chain) = self.checkout_chain_for(&floor, repo, full_check)?;
         self.verify_authenticated_ciphertext(&chain)
     }
 
     pub fn verify_ciphertext_expect(&self, expected_id: &str) -> Result<Manifest> {
-        self.verify_ciphertext_expect_inner(expected_id, None)
+        self.verify_ciphertext_expect_with_full_check(expected_id, false)
+    }
+
+    pub fn verify_ciphertext_expect_with_full_check(
+        &self,
+        expected_id: &str,
+        full_check: bool,
+    ) -> Result<Manifest> {
+        self.verify_ciphertext_expect_inner(expected_id, None, full_check)
     }
 
     pub fn verify_ciphertext_expect_in_checkout(
@@ -1398,13 +1426,23 @@ impl<S: Storage> EncryptedRepository<S> {
         repo: &GitRepository,
         expected_id: &str,
     ) -> Result<Manifest> {
-        self.verify_ciphertext_expect_inner(expected_id, Some(repo))
+        self.verify_ciphertext_expect_in_checkout_with_full_check(repo, expected_id, false)
+    }
+
+    pub fn verify_ciphertext_expect_in_checkout_with_full_check(
+        &self,
+        repo: &GitRepository,
+        expected_id: &str,
+        full_check: bool,
+    ) -> Result<Manifest> {
+        self.verify_ciphertext_expect_inner(expected_id, Some(repo), full_check)
     }
 
     fn verify_ciphertext_expect_inner(
         &self,
         expected_id: &str,
         repo: Option<&GitRepository>,
+        full_check: bool,
     ) -> Result<Manifest> {
         let floor = self.lock_floor()?;
         let pinned = floor.read()?;
@@ -1431,22 +1469,30 @@ impl<S: Storage> EncryptedRepository<S> {
             None
         };
 
-        let chain = self.read_current_chain(pinned.as_ref(), true)?;
-        let chain = self.validate_current_chain(chain, pinned.as_ref(), true)?;
+        let chain = self.read_current_chain(pinned.as_ref(), full_check)?;
+        let chain = self.validate_current_chain(chain, pinned.as_ref(), full_check)?;
         if let Some((_, progress)) = &checkout_state
             && let Some(binding) = &progress.binding
         {
             self.validate_checkout_binding(&chain, binding)?;
         }
-        if !chain.iter().any(|state| state.id == expected_id) {
+        let expected_is_current = chain.iter().any(|state| state.id == expected_id);
+        let expected_is_historical = if expected_is_current {
+            false
+        } else if let Some(pinned) = pinned.as_ref() {
+            self.floor_history_contains(&chain, pinned, expected_id, full_check)?
+        } else {
+            false
+        };
+        if !expected_is_current && !expected_is_historical {
             bail!(
                 "expected manifest {} is not on the authenticated storage chain",
                 safe_diagnostic(expected_id)
             )
         }
 
-        let manifest = self.verify_authenticated_ciphertext(&chain)?;
         let head = chain.first().context("manifest chain is empty")?;
+        let manifest = head.manifest.clone();
         floor.upgrade()?;
         floor.advance(ContinuityFloor::at(
             &head.id,
@@ -1465,7 +1511,55 @@ impl<S: Storage> EncryptedRepository<S> {
             });
             checkout.write(progress)?;
         }
+        self.verify_authenticated_ciphertext(&chain)?;
         Ok(manifest)
+    }
+
+    fn floor_history_contains(
+        &self,
+        chain: &[OpenedState],
+        floor: &ContinuityFloor,
+        expected_id: &str,
+        full_check: bool,
+    ) -> Result<bool> {
+        let anchor = chain
+            .iter()
+            .find(|state| state.id == floor.head_id)
+            .context("authenticated storage chain does not include its continuity floor")?;
+        let mut manifest = anchor.manifest.clone();
+        let mut generation_key = anchor.generation_key.clone();
+        let mut budget = if full_check {
+            RecoveryBudget::full_check(self.recovery_byte_budget)
+        } else {
+            RecoveryBudget::bounded(self.recovery_byte_budget)
+        };
+        let mut seen = HashSet::new();
+        while let Some(previous_id) = manifest.previous.clone() {
+            if !seen.insert(previous_id.clone()) {
+                return Err(proven_invalid(anyhow::anyhow!(
+                    "manifest chain contains a cycle"
+                )));
+            }
+            let (id, encrypted, header) = self.read_manifest_material(&previous_id, &mut budget)?;
+            budget.charge_crypto(&header)?;
+            let parent_key = unwrap_predecessor_key(&generation_key, &manifest, &header)
+                .map_err(proven_invalid)?;
+            let opened = open_manifest(&encrypted, &parent_key).map_err(proven_invalid)?;
+            if opened.header != header
+                || opened.manifest.repository_root != floor.repository_root
+                || opened.manifest.generation.checked_add(1) != Some(manifest.generation)
+            {
+                return Err(proven_invalid(anyhow::anyhow!(
+                    "historical manifest {id} does not precede its authenticated successor"
+                )));
+            }
+            if id == expected_id {
+                return Ok(true);
+            }
+            manifest = opened.manifest;
+            generation_key = parent_key;
+        }
+        Ok(false)
     }
 
     fn verify_authenticated_ciphertext(&self, chain: &[OpenedState]) -> Result<Manifest> {

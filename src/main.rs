@@ -85,6 +85,9 @@ enum Command {
         expect: Option<String>,
         #[arg(long)]
         key: Option<PathBuf>,
+        /// Permit the manifest chain to exceed normal traversal limits
+        #[arg(long)]
+        force_full_check: bool,
     },
     /// Explicitly authenticate and import a complete history beyond normal traversal limits
     Bootstrap {
@@ -407,6 +410,7 @@ fn run() -> Result<()> {
             target,
             expect,
             key,
+            force_full_check,
         } => {
             let local = GitRepository::from_environment()?;
             let target = Target::resolve(&target, key, local.as_ref())?;
@@ -414,11 +418,21 @@ fn run() -> Result<()> {
             let manifest =
                 with_repository!(&target, |repository| match (checkout, expect.as_deref(),) {
                     (Some(checkout), Some(expected)) => {
-                        repository.verify_ciphertext_expect_in_checkout(checkout, expected)?
+                        repository.verify_ciphertext_expect_in_checkout_with_full_check(
+                            checkout,
+                            expected,
+                            force_full_check,
+                        )?
                     }
-                    (None, Some(expected)) => repository.verify_ciphertext_expect(expected)?,
-                    (Some(checkout), None) => repository.verify_ciphertext_in_checkout(checkout)?,
-                    (None, None) => repository.verify_ciphertext()?,
+                    (None, Some(expected)) => repository
+                        .verify_ciphertext_expect_with_full_check(expected, force_full_check)?,
+                    (Some(checkout), None) => repository
+                        .verify_ciphertext_in_checkout_with_full_check(
+                            checkout,
+                            force_full_check
+                        )?,
+                    (None, None) =>
+                        repository.verify_ciphertext_with_full_check(force_full_check)?,
                 });
             println!(
                 "verified generation {} ({} refs, {} packs)",
