@@ -460,7 +460,7 @@ fn storage_format_controls_are_escaped_in_cli_helper_and_recovery_output() {
     success(&sandbox.e2ee(&repo, &["init", &url]).output().unwrap());
     fs::write(
         storage.join("FORMAT"),
-        b"git-remote-e2ee storage 8\n\r\x1b]52;c;injected\x07\n",
+        b"git-remote-e2ee storage 9\n\r\x1b]52;c;injected\x07\n",
     )
     .unwrap();
 
@@ -468,7 +468,7 @@ fn storage_format_controls_are_escaped_in_cli_helper_and_recovery_output() {
     assert!(!verify.status.success());
     let verify_error = String::from_utf8(verify.stderr).unwrap();
     assert!(
-        verify_error.contains("format 8\\n\\r\\u{1b}"),
+        verify_error.contains("format 9\\n\\r\\u{1b}"),
         "{verify_error}"
     );
     assert!(!verify_error.contains(['\x1b', '\x07', '\r']));
@@ -482,7 +482,7 @@ fn storage_format_controls_are_escaped_in_cli_helper_and_recovery_output() {
     assert!(!fetch.status.success());
     let helper_error = String::from_utf8(fetch.stderr).unwrap();
     assert!(
-        helper_error.contains("format 8\\n\\r\\u{1b}"),
+        helper_error.contains("format 9\\n\\r\\u{1b}"),
         "{helper_error}"
     );
     assert!(!helper_error.contains(['\x1b', '\x07', '\r']));
@@ -493,7 +493,7 @@ fn storage_format_controls_are_escaped_in_cli_helper_and_recovery_output() {
         .unwrap();
     assert!(recover.status.success());
     let report = String::from_utf8(recover.stdout).unwrap();
-    assert!(report.contains("format 8\\n\\r\\u{1b}"), "{report}");
+    assert!(report.contains("format 9\\n\\r\\u{1b}"), "{report}");
     assert!(!report.contains(['\x1b', '\x07', '\r']));
     assert!(report.lines().count() > 1);
     assert_eq!(

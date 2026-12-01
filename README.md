@@ -78,11 +78,13 @@ whole repository like gcrypt, and fixes what makes that painful to live with:
   administrator can revoke one device without rewriting history, and the
   revoked device gets no keys for anything pushed after that.
 
-It also hides who has access (storage sees only a padded device count), gives
-devices read, write, or admin roles, detects tampering and rollback, supports
-branches, tags, and explicit force pushes, and ships as two Rust binaries with
-all cryptography built in. Storage can be any Git host (GitHub, GitLab, a bare
-repository) or a local or mounted directory.
+It encrypts the exact reader list and policy contents, while storage sees
+padded reader and device-history buckets, object sizes, update timing, and pack
+presence. Devices can have read, write, or admin roles; the system detects
+tampering and rollback, supports branches, tags, and explicit force pushes,
+and ships as two Rust binaries with all cryptography built in. Storage can be
+any Git host (GitHub, GitLab, a bare repository) or a local or mounted
+directory.
 
 Under the hood, Git runs on your machine as usual. The helper encrypts the
 packs and refs Git hands it, uploads them as opaque immutable objects, and then

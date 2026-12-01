@@ -14,10 +14,14 @@ use crate::crypto::{
     wrap_generation_key_with_seed,
 };
 use crate::error::{ForeignRepository, NotActiveReader, Unsupported};
-use crate::policy::PolicyState;
+use crate::policy::{PolicyState, decode_policy_region, encode_policy_region};
 
 pub const MAX_GENERATION_ENVELOPES: usize = 4096;
 const MIN_GENERATION_ENVELOPES: usize = 4;
+const SEALED_HEADER_REGION_BASE_BYTES: usize = 512;
+const SEALED_HEADER_REGION_BYTES_PER_READER: usize = 256;
+const REGION_LENGTH_PREFIX_BYTES: usize = 4;
+const SYMMETRIC_ENVELOPE_OVERHEAD: usize = 48;
 const MANIFEST_SIGNATURE_DOMAIN: &[u8] = domain!("manifest");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,8 +166,6 @@ pub enum ManifestAuthorization {
     Checkpoint,
 }
 
-/// The complete plaintext part of a v5 manifest. Device identities and policy
-/// metadata are only present in the encrypted sealed header.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestHeader {
@@ -262,14 +264,16 @@ pub fn seal_manifest(
     let commitment = commit_key(generation_key);
     let (generation_key_envelopes, envelope_audit) =
         build_envelopes(policy, &manifest, generation_key, &commitment)?;
+    let introduced_policy_region = manifest
+        .introduced_policy
+        .as_deref()
+        .map(|bytes| encode_policy_region(bytes, policy).map(|region| BASE64.encode(region)))
+        .transpose()?;
     let body = serde_json::to_vec(&ManifestBody {
         refs: manifest.refs.clone(),
         new_packs: manifest.new_packs.clone(),
         predecessor_key_wrap: manifest.predecessor_key_wrap.clone(),
-        introduced_policy: manifest
-            .introduced_policy
-            .as_deref()
-            .map(|bytes| BASE64.encode(bytes)),
+        introduced_policy: introduced_policy_region,
     })?;
     let body_key = derive_subkey(
         generation_key,
@@ -314,14 +318,23 @@ pub fn seal_manifest(
         signature: BASE64.encode(key.sign_domain(MANIFEST_SIGNATURE_DOMAIN, &signed_bytes)?),
     };
     let sealed_bytes = serde_json::to_vec(&sealed)?;
+    let sealed_region = pad_region(
+        &sealed_bytes,
+        sealed_header_region_length(header.generation_key_envelopes.len())?,
+    )?;
     let (sealed_key, nonce_key) = sealed_header_keys(generation_key, &header)?;
     let sealed_header_ciphertext =
-        seal_deterministic(&sealed_key, &nonce_key, &sealed_bytes, &exact_header)?;
-    Ok(serde_json::to_vec(&ManifestEnvelope {
-        header: BASE64.encode(exact_header),
+        seal_deterministic(&sealed_key, &nonce_key, &sealed_region, &exact_header)?;
+    let encrypted = serde_json::to_vec(&ManifestEnvelope {
+        header: BASE64.encode(&exact_header),
         sealed_header_ciphertext: BASE64.encode(sealed_header_ciphertext),
         body_ciphertext: BASE64.encode(body_ciphertext),
-    })?)
+    })?;
+    if encrypted.len() as u64 > crate::storage::MAX_MANIFEST_BYTES {
+        bail!("manifest object exceeds the 16 MiB storage limit")
+    }
+    validate_future_revocation_capacity(policy, &manifest, &header)?;
+    Ok(encrypted)
 }
 
 /// Checks the format version before the full schema, so a future format is
@@ -444,13 +457,18 @@ pub fn open_manifest(encrypted: &[u8], generation_key: &[u8; 32]) -> Result<Open
     }
 
     let (sealed_key, nonce_key) = sealed_header_keys(generation_key, &header)?;
-    let sealed_bytes = open_deterministic(
+    let sealed_region = open_deterministic(
         &sealed_key,
         &nonce_key,
         &sealed_header_ciphertext,
         &exact_header,
     )
     .context("open sealed manifest header")?;
+    let sealed_bytes = unpad_region(
+        &sealed_region,
+        sealed_header_region_length(header.generation_key_envelopes.len())?,
+        "sealed manifest header",
+    )?;
     let sealed: SealedHeaderEnvelope =
         serde_json::from_slice(&sealed_bytes).context("parse sealed manifest header")?;
     if serde_json::to_vec(&sealed)? != sealed_bytes {
@@ -488,7 +506,12 @@ pub fn open_manifest(encrypted: &[u8], generation_key: &[u8; 32]) -> Result<Open
     let body: ManifestBody = serde_json::from_slice(&body_bytes).context("parse manifest body")?;
     let introduced_policy = body
         .introduced_policy
-        .map(|encoded| BASE64.decode(encoded).context("decode introduced policy"))
+        .map(|encoded| {
+            let region = BASE64
+                .decode(encoded)
+                .context("decode introduced policy region")?;
+            decode_policy_region(&region)
+        })
         .transpose()?;
     let manifest = Manifest {
         format_version: header.format_version,
@@ -942,6 +965,130 @@ fn manifest_signed_bytes(exact_header: &[u8], exact_content: &[u8], body_digest:
     bytes
 }
 
+fn sealed_header_region_length(reader_bucket: usize) -> Result<usize> {
+    SEALED_HEADER_REGION_BASE_BYTES
+        .checked_add(
+            SEALED_HEADER_REGION_BYTES_PER_READER
+                .checked_mul(reader_bucket)
+                .context("sealed header padding bucket is too large")?,
+        )
+        .context("sealed header region size overflow")
+}
+
+fn pad_region(content: &[u8], region_len: usize) -> Result<Vec<u8>> {
+    let capacity = region_len
+        .checked_sub(REGION_LENGTH_PREFIX_BYTES)
+        .context("padded region is shorter than its length prefix")?;
+    if content.len() > capacity {
+        bail!("signed manifest content does not fit its padding bucket")
+    }
+    let actual_len =
+        u32::try_from(content.len()).context("manifest content exceeds length prefix")?;
+    let mut region = vec![0; region_len];
+    region[..REGION_LENGTH_PREFIX_BYTES].copy_from_slice(&actual_len.to_le_bytes());
+    region[REGION_LENGTH_PREFIX_BYTES..REGION_LENGTH_PREFIX_BYTES + content.len()]
+        .copy_from_slice(content);
+    Ok(region)
+}
+
+fn unpad_region(region: &[u8], expected_len: usize, name: &str) -> Result<Vec<u8>> {
+    if region.len() != expected_len {
+        bail!("{name} has an incorrect padded length")
+    }
+    if region.len() < REGION_LENGTH_PREFIX_BYTES {
+        bail!("{name} is shorter than its length prefix")
+    }
+    let actual_len = u32::from_le_bytes(
+        region[..REGION_LENGTH_PREFIX_BYTES]
+            .try_into()
+            .expect("fixed length prefix"),
+    ) as usize;
+    let content_end = REGION_LENGTH_PREFIX_BYTES
+        .checked_add(actual_len)
+        .context("manifest region length overflow")?;
+    if content_end > region.len() {
+        bail!("{name} declares content beyond its padded length")
+    }
+    if region[content_end..].iter().any(|byte| *byte != 0) {
+        bail!("{name} contains non-zero padding")
+    }
+    Ok(region[REGION_LENGTH_PREFIX_BYTES..content_end].to_vec())
+}
+
+fn validate_future_revocation_capacity(
+    policy: &PolicyState,
+    manifest: &Manifest,
+    current_header: &ManifestHeader,
+) -> Result<()> {
+    let Some((policy_region_len, next_reader_count)) = policy.future_revocation_region()? else {
+        return Ok(());
+    };
+    let Some(next_generation) = manifest.generation.checked_add(1) else {
+        return Ok(());
+    };
+    let next_reader_bucket = next_reader_count
+        .checked_next_power_of_two()
+        .context("future padded reader count is too large")?
+        .max(MIN_GENERATION_ENVELOPES);
+    if next_reader_bucket > current_header.generation_key_envelopes.len() {
+        bail!("future revocation would increase the padded reader count")
+    }
+    let mut future_header = current_header.clone();
+    future_header.generation = next_generation;
+    future_header.previous = Some("0".repeat(64));
+    future_header
+        .generation_key_envelopes
+        .truncate(next_reader_bucket);
+    let future_header_len = serde_json::to_vec(&future_header)?.len();
+    let predecessor_link_len = base64_encoded_len(SYMMETRIC_ENVELOPE_OVERHEAD + 32)?;
+    let future_body = ManifestBody {
+        refs: manifest.refs.clone(),
+        new_packs: Vec::new(),
+        predecessor_key_wrap: Some("A".repeat(predecessor_link_len)),
+        introduced_policy: Some(String::new()),
+    };
+    let body_with_empty_policy = serde_json::to_vec(&future_body)?.len();
+    let body_plaintext_len = body_with_empty_policy
+        .checked_sub(2)
+        .and_then(|len| len.checked_add(base64_encoded_len(policy_region_len).ok()?))
+        .context("future revocation manifest body size overflow")?;
+    let sealed_plaintext_len = sealed_header_region_length(next_reader_bucket)?;
+    let empty_envelope_len = serde_json::to_vec(&ManifestEnvelope {
+        header: String::new(),
+        sealed_header_ciphertext: String::new(),
+        body_ciphertext: String::new(),
+    })?
+    .len();
+    let header_base64_len = base64_encoded_len(future_header_len)?;
+    let sealed_ciphertext_len = sealed_plaintext_len
+        .checked_add(SYMMETRIC_ENVELOPE_OVERHEAD)
+        .context("future revocation sealed header size overflow")?;
+    let sealed_base64_len = base64_encoded_len(sealed_ciphertext_len)?;
+    let body_ciphertext_len = body_plaintext_len
+        .checked_add(SYMMETRIC_ENVELOPE_OVERHEAD)
+        .context("future revocation body size overflow")?;
+    let body_base64_len = base64_encoded_len(body_ciphertext_len)?;
+    let future_object_len = empty_envelope_len
+        .checked_add(header_base64_len)
+        .and_then(|len| len.checked_add(sealed_base64_len))
+        .and_then(|len| len.checked_add(body_base64_len))
+        .context("future revocation manifest size overflow")?;
+    if future_object_len as u64 > crate::storage::MAX_MANIFEST_BYTES {
+        bail!(
+            "cannot publish this push: a future policy revocation would exceed the 16 MiB manifest limit"
+        )
+    }
+    Ok(())
+}
+
+fn base64_encoded_len(bytes: usize) -> Result<usize> {
+    bytes
+        .checked_add(2)
+        .and_then(|rounded| rounded.checked_div(3))
+        .and_then(|groups| groups.checked_mul(4))
+        .context("base64 encoded length overflow")
+}
+
 fn generation_key_aad(
     root: &str,
     generation: u64,
@@ -980,7 +1127,7 @@ fn push_field(output: &mut Vec<u8>, value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{KeyFile, open_with_key, random_key};
+    use crate::crypto::{KeyFile, random_key};
     use crate::policy::{DeviceRecord, DeviceRoles};
 
     fn add_reader(owner: &KeyFile, parent: &PolicyState, reader: &KeyFile) -> PolicyState {
@@ -1040,8 +1187,15 @@ mod tests {
         let mut header_bytes = BASE64.decode(&envelope.header).unwrap();
         let mut header: ManifestHeader = serde_json::from_slice(&header_bytes).unwrap();
         let sealed_ciphertext = BASE64.decode(&envelope.sealed_header_ciphertext).unwrap();
-        let (sealed_key, _) = sealed_header_keys(generation_key, &header).unwrap();
-        let sealed_bytes = open_with_key(&sealed_key, &sealed_ciphertext, &header_bytes).unwrap();
+        let (sealed_key, nonce_key) = sealed_header_keys(generation_key, &header).unwrap();
+        let sealed_region =
+            open_deterministic(&sealed_key, &nonce_key, &sealed_ciphertext, &header_bytes).unwrap();
+        let sealed_bytes = unpad_region(
+            &sealed_region,
+            sealed_header_region_length(header.generation_key_envelopes.len()).unwrap(),
+            "sealed manifest header",
+        )
+        .unwrap();
         let mut sealed: SealedHeaderEnvelope = serde_json::from_slice(&sealed_bytes).unwrap();
         let mut exact_content = BASE64.decode(&sealed.content).unwrap();
         edit(&mut header, &mut exact_content);
@@ -1055,11 +1209,16 @@ mod tests {
                 .sign_domain(MANIFEST_SIGNATURE_DOMAIN, &signed)
                 .unwrap(),
         );
-        let sealed_bytes = serde_json::to_vec(&sealed).unwrap();
         envelope.header = BASE64.encode(&header_bytes);
         let (sealed_key, nonce_key) = sealed_header_keys(generation_key, &header).unwrap();
+        let sealed_bytes = serde_json::to_vec(&sealed).unwrap();
+        let sealed_region = pad_region(
+            &sealed_bytes,
+            sealed_header_region_length(header.generation_key_envelopes.len()).unwrap(),
+        )
+        .unwrap();
         envelope.sealed_header_ciphertext = BASE64.encode(
-            seal_deterministic(&sealed_key, &nonce_key, &sealed_bytes, &header_bytes).unwrap(),
+            seal_deterministic(&sealed_key, &nonce_key, &sealed_region, &header_bytes).unwrap(),
         );
         envelope.body_ciphertext = BASE64.encode(body_ciphertext);
         serde_json::to_vec(&envelope).unwrap()
@@ -1074,11 +1233,18 @@ mod tests {
         let mut envelope: ManifestEnvelope = serde_json::from_slice(&signed).unwrap();
         let header_bytes = BASE64.decode(&envelope.header).unwrap();
         let header: ManifestHeader = serde_json::from_slice(&header_bytes).unwrap();
-        let (sealed_key, _) = sealed_header_keys(&generation_key, &header).unwrap();
-        let sealed_bytes = open_with_key(
+        let (sealed_key, nonce_key) = sealed_header_keys(&generation_key, &header).unwrap();
+        let sealed_region = open_deterministic(
             &sealed_key,
+            &nonce_key,
             &BASE64.decode(&envelope.sealed_header_ciphertext).unwrap(),
             &header_bytes,
+        )
+        .unwrap();
+        let sealed_bytes = unpad_region(
+            &sealed_region,
+            sealed_header_region_length(header.generation_key_envelopes.len()).unwrap(),
+            "sealed manifest header",
         )
         .unwrap();
 
@@ -1097,8 +1263,13 @@ mod tests {
         let sealed: serde_json::Value = serde_json::from_slice(&sealed_bytes).unwrap();
         let re_encoded = serde_json::to_vec_pretty(&sealed).unwrap();
         let (sealed_key, nonce_key) = sealed_header_keys(&generation_key, &header).unwrap();
+        let re_encoded_region = pad_region(
+            &re_encoded,
+            sealed_header_region_length(header.generation_key_envelopes.len()).unwrap(),
+        )
+        .unwrap();
         envelope.sealed_header_ciphertext = BASE64.encode(
-            seal_deterministic(&sealed_key, &nonce_key, &re_encoded, &header_bytes).unwrap(),
+            seal_deterministic(&sealed_key, &nonce_key, &re_encoded_region, &header_bytes).unwrap(),
         );
         let error = open_manifest(&serde_json::to_vec(&envelope).unwrap(), &generation_key)
             .unwrap_err()
@@ -1358,10 +1529,24 @@ mod tests {
                 0,
             )
             .unwrap();
-            let opened_sealed = open_with_key(
+            let opened_sealed = open_deterministic(
                 &key,
+                &derive_subkey(
+                    &generation_key,
+                    &header.repository_root,
+                    header.generation,
+                    SubkeyKind::SealedHeaderNonce,
+                    0,
+                )
+                .unwrap(),
                 &sealed_ciphertext,
                 &serde_json::to_vec(&header).unwrap(),
+            )
+            .unwrap();
+            let opened_sealed = unpad_region(
+                &opened_sealed,
+                sealed_header_region_length(header.generation_key_envelopes.len()).unwrap(),
+                "sealed manifest header",
             )
             .unwrap();
             let sealed: SealedHeaderEnvelope = serde_json::from_slice(&opened_sealed).unwrap();
