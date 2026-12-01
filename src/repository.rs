@@ -15,7 +15,8 @@ use crate::crypto::{
 use crate::error::{
     BudgetExhausted, CheckoutFloorMismatch, ForeignRepository, InvalidState,
     MissingContinuityFloor, MissingStorageHead, NotActiveReader, ObjectUnavailable,
-    PublicationUnknown, PublishedContinuityFloorNotSaved, Unsupported, publication_failpoint,
+    PublicationUnknown, RevocationRecoveryKind, RevocationRecoveryNeeded, Unsupported,
+    publication_failpoint,
 };
 use crate::git;
 use crate::gitcmd::GitRepository;
@@ -810,24 +811,42 @@ impl<S: Storage> EncryptedRepository<S> {
         let next = transition_manifest(current, &next_policy, policy_bytes, &next_key)?;
         next_policy.validate_successor(&current.policy)?;
         let floor_policy = next_policy.to_bytes()?;
-        let committed = self.commit_manifest(
+        let committed = match self.commit_manifest(
             Some(current),
             &next_policy,
             Some(&current.policy),
             &next_key,
             ManifestAuthorization::PolicyTransition,
             next.clone(),
-        )?;
+        ) {
+            Ok(committed) => committed,
+            Err(error) if floor_failure_is_error => {
+                let unknown_id = error
+                    .downcast_ref::<PublicationUnknown>()
+                    .map(|unknown| unknown.manifest_id.clone());
+                if let Some(manifest_id) = unknown_id {
+                    return Err(RevocationRecoveryNeeded::generic(
+                        manifest_id,
+                        RevocationRecoveryKind::PublicationUnknown,
+                        error,
+                    )
+                    .into());
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let manifest_id = committed.id;
         warn_publication_bookkeeping(&manifest_id, &committed.publication);
         let floor_update = publication_failpoint("continuity-floor")
             .and_then(|()| floor.advance(ContinuityFloor::at(&manifest_id, &next, floor_policy)));
         if let Err(error) = floor_update {
             if floor_failure_is_error {
-                return Err(PublishedContinuityFloorNotSaved {
+                return Err(RevocationRecoveryNeeded::generic(
                     manifest_id,
-                    source: error,
-                }
+                    RevocationRecoveryKind::ContinuityFloorNotSaved,
+                    error,
+                )
                 .into());
             }
             warn_published_step(&manifest_id, "continuity floor not saved");

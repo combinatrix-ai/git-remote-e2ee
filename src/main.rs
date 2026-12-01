@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use git_remote_e2ee::continuity::default_state_dir;
 use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
 use git_remote_e2ee::error::{
-    PublicationUnknown, PublishedContinuityFloorNotSaved, PublishedRevocationFloorNotSaved,
+    PublicationUnknown, PublishedContinuityFloorNotSaved, RevocationRecoveryNeeded,
 };
 use git_remote_e2ee::git::ensure_sha1_inner_repository;
 use git_remote_e2ee::gitcmd::GitRepository;
@@ -270,7 +270,7 @@ macro_rules! with_repository {
 fn main() {
     if let Err(error) = run() {
         let message = error
-            .downcast_ref::<PublishedRevocationFloorNotSaved>()
+            .downcast_ref::<RevocationRecoveryNeeded>()
             .map(ToString::to_string)
             .or_else(|| {
                 error
@@ -491,6 +491,7 @@ fn run() -> Result<()> {
         } => {
             let local = GitRepository::from_environment()?;
             let target_name = target.clone();
+            let key_argument = key.clone();
             let target = Target::resolve(&target, key, local.as_ref())?;
             let checkout = checkout_for_target(local.as_ref(), &target)?;
             let result = with_repository!(&target, |repository| match checkout {
@@ -500,14 +501,14 @@ fn run() -> Result<()> {
             let (manifest, policy) = match result {
                 Ok(result) => result,
                 Err(error) => {
-                    if let Some(floor_error) =
-                        error.downcast_ref::<PublishedContinuityFloorNotSaved>()
-                    {
-                        return Err(PublishedRevocationFloorNotSaved {
-                            manifest_id: floor_error.manifest_id.clone(),
-                            target: safe_diagnostic(&target_name),
-                            source: error,
-                        }
+                    if let Some(recovery) = error.downcast_ref::<RevocationRecoveryNeeded>() {
+                        return Err(RevocationRecoveryNeeded::for_cli(
+                            recovery.manifest_id.clone(),
+                            recovery.kind,
+                            &target_name,
+                            key_argument.as_deref(),
+                            error,
+                        )
                         .into());
                     }
                     return Err(error);

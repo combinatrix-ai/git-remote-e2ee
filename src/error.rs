@@ -2,9 +2,11 @@
 //! by message text, because messages can carry storage-controlled strings.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+
+use crate::url::{carrier_address_has_credentials, escape_terminal_controls};
 
 /// A required storage object is missing or could not be read.
 #[derive(Debug, Error)]
@@ -87,15 +89,91 @@ pub struct PublishedContinuityFloorNotSaved {
     pub source: anyhow::Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationRecoveryKind {
+    PublicationUnknown,
+    ContinuityFloorNotSaved,
+}
+
 #[derive(Debug, Error)]
-#[error(
-    "published {manifest_id}, continuity floor not saved; stop automatic sync and run exactly `git-e2ee verify {target} --expect {manifest_id}` before further pushes"
-)]
-pub struct PublishedRevocationFloorNotSaved {
+#[error("{message}")]
+pub struct RevocationRecoveryNeeded {
     pub manifest_id: String,
-    pub target: String,
+    pub kind: RevocationRecoveryKind,
+    pub message: String,
     #[source]
     pub source: anyhow::Error,
+}
+
+impl RevocationRecoveryNeeded {
+    pub fn generic(
+        manifest_id: String,
+        kind: RevocationRecoveryKind,
+        source: anyhow::Error,
+    ) -> Self {
+        Self::new(manifest_id, kind, None, None, source)
+    }
+
+    pub fn for_cli(
+        manifest_id: String,
+        kind: RevocationRecoveryKind,
+        target: &str,
+        key: Option<&Path>,
+        source: anyhow::Error,
+    ) -> Self {
+        Self::new(manifest_id, kind, Some(target), key, source)
+    }
+
+    fn new(
+        manifest_id: String,
+        kind: RevocationRecoveryKind,
+        target: Option<&str>,
+        key: Option<&Path>,
+        source: anyhow::Error,
+    ) -> Self {
+        let target_has_credentials = target.is_some_and(carrier_address_has_credentials);
+        let command_target = if target.is_none() || target_has_credentials {
+            "<target>".to_owned()
+        } else {
+            shell_argument(target.unwrap_or_default())
+        };
+        let key_argument = key
+            .map(|path| format!(" --key {}", shell_argument(&path.display().to_string())))
+            .unwrap_or_default();
+        let command =
+            format!("git-e2ee verify {command_target} --expect {manifest_id}{key_argument}");
+        let reminder = if target.is_none() || target_has_credentials {
+            " Pass the same target and --key <path> you used."
+        } else {
+            ""
+        };
+        let message = match kind {
+            RevocationRecoveryKind::PublicationUnknown => format!(
+                "revoke publication outcome unknown for manifest {manifest_id}; stop automatic sync and run exactly `{command}` before any push.{reminder}"
+            ),
+            RevocationRecoveryKind::ContinuityFloorNotSaved => format!(
+                "published {manifest_id}, continuity floor not saved; stop automatic sync and run exactly `{command}` before further pushes.{reminder}"
+            ),
+        };
+        Self {
+            manifest_id,
+            kind,
+            message,
+            source,
+        }
+    }
+}
+
+fn shell_argument(value: &str) -> String {
+    let value = escape_terminal_controls(value);
+    if value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || "/._:-#".contains(character))
+    {
+        value
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 // Release builds compile the failpoint out, so the variable cannot make a
@@ -111,4 +189,51 @@ pub(crate) fn publication_failpoint(stage: &str) -> anyhow::Result<()> {
 #[cfg(not(debug_assertions))]
 pub(crate) fn publication_failpoint(_stage: &str) -> anyhow::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RevocationRecoveryKind, RevocationRecoveryNeeded};
+
+    #[test]
+    fn revocation_recovery_command_preserves_public_target_and_key() {
+        let error = RevocationRecoveryNeeded::for_cli(
+            "a".repeat(64),
+            RevocationRecoveryKind::ContinuityFloorNotSaved,
+            "e2ee::https://host/team/repo.git",
+            Some(std::path::Path::new("/tmp/device key.json")),
+            anyhow::anyhow!("floor write failed"),
+        );
+        assert!(
+            error
+                .message
+                .contains("git-e2ee verify e2ee::https://host/team/repo.git --expect"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("--key '/tmp/device key.json'"));
+    }
+
+    #[test]
+    fn revocation_recovery_command_never_prints_credentials() {
+        let error = RevocationRecoveryNeeded::for_cli(
+            "b".repeat(64),
+            RevocationRecoveryKind::PublicationUnknown,
+            "e2ee::https://alice:secret@host/team/repo.git",
+            Some(std::path::Path::new("/tmp/device.json")),
+            anyhow::anyhow!("push result unavailable"),
+        );
+        assert!(
+            error.message.contains("git-e2ee verify <target> --expect")
+                && error.message.contains("--key /tmp/device.json")
+                && error
+                    .message
+                    .contains("same target and --key <path> you used"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("alice"), "{}", error.message);
+        assert!(!error.message.contains("secret"), "{}", error.message);
+        assert!(!error.message.contains("[redacted]"), "{}", error.message);
+    }
 }

@@ -43,6 +43,21 @@ struct RevokeResult {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+struct RevokeUnknownResult {
+    exit_code: Option<i32>,
+    stderr: String,
+    before: String,
+    after: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ApiRevokeUnknownResult {
+    error: String,
+    before: String,
+    after: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct CliBookkeepingResult {
     exit_code: Option<i32>,
     stdout: String,
@@ -67,10 +82,19 @@ struct PushSetup {
 }
 
 fn child_test(test_name: &str, root: &Path, failpoint: Option<&str>) -> Output {
+    child_test_mode(test_name, root, failpoint, "worker")
+}
+
+fn child_test_mode(
+    test_name: &str,
+    root: &Path,
+    failpoint: Option<&str>,
+    worker_mode: &str,
+) -> Output {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", test_name, "--nocapture"])
-        .env(WORKER_ENV, "1")
+        .env(WORKER_ENV, worker_mode)
         .env(ROOT_ENV, root)
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -326,6 +350,92 @@ fn run_revoke_worker() {
             current_verify_stdout: String::from_utf8_lossy(&current_verify.stdout).into_owned(),
             floor_head: floor["head_id"].as_str().unwrap().to_owned(),
             checkout_binding_head: progress["binding"]["head_id"].as_str().unwrap().to_owned(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn prepare_revoke_fixture(root: &Path) -> (PushSetup, String) {
+    let setup = setup_push(root);
+    let owner = KeyFile::read(&setup.key_path).unwrap();
+    let repository = EncryptedRepository::new(
+        GitStorage::open_trusted_local(setup.carrier.to_str().unwrap()).unwrap(),
+        owner.clone(),
+        setup.state_home.join("git-e2ee"),
+    );
+    let reader = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
+    let reader_id = reader.device_id().unwrap();
+    repository
+        .add_device(
+            reader.public_device().unwrap(),
+            "reader",
+            DeviceRoles::reader(),
+        )
+        .unwrap();
+    fs::write(root.join("reader-id"), &reader_id).unwrap();
+    (setup, reader_id)
+}
+
+fn read_revoke_fixture(root: &Path) -> PushSetup {
+    PushSetup {
+        root: root.to_path_buf(),
+        source: root.join("source"),
+        carrier: root.join("carrier.git"),
+        key_path: root.join("repository.key.json"),
+        state_home: root.join("state"),
+        cache: root.join("carrier-cache"),
+        genesis: String::new(),
+    }
+}
+
+fn run_revoke_unknown_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let setup = read_revoke_fixture(&root);
+    let before = current_storage_head(&setup);
+    let reader_id = fs::read_to_string(root.join("reader-id")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
+        .current_dir(&setup.source)
+        .args(["device-revoke", "private", reader_id.trim(), "--key"])
+        .arg(&setup.key_path)
+        .env("XDG_STATE_HOME", &setup.state_home)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("GIT_REMOTE_E2EE_CACHE_DIR", &setup.cache)
+        .output()
+        .unwrap();
+    let after = current_storage_head(&setup);
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&RevokeUnknownResult {
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            before,
+            after,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_api_revoke_unknown_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let setup = read_revoke_fixture(&root);
+    let before = current_storage_head(&setup);
+    let reader_id = fs::read_to_string(root.join("reader-id")).unwrap();
+    let owner = KeyFile::read(&setup.key_path).unwrap();
+    let repository = EncryptedRepository::new(
+        GitStorage::open_trusted_local(setup.carrier.to_str().unwrap()).unwrap(),
+        owner,
+        setup.state_home.join("git-e2ee"),
+    );
+    let error = repository.revoke_device(reader_id.trim()).unwrap_err();
+    let after = current_storage_head(&setup);
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&ApiRevokeUnknownResult {
+            error: error.to_string(),
+            before,
+            after,
         })
         .unwrap(),
     )
@@ -616,9 +726,15 @@ fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
     assert!(
         result.stderr.contains("stop automatic sync")
             && result.stderr.contains(&format!(
-                "git-e2ee verify private --expect {}",
-                result.after
+                "git-e2ee verify private --expect {} --key {}",
+                result.after,
+                temporary.path().join("repository.key.json").display()
             )),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("run git fetch"),
         "{}",
         result.stderr
     );
@@ -641,6 +757,113 @@ fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
     );
     assert_eq!(result.floor_head, result.after);
     assert_eq!(result.checkout_binding_head, result.after);
+}
+
+#[test]
+fn revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery() {
+    if let Some(mode) = env::var_os(WORKER_ENV) {
+        if mode == "prepare" {
+            prepare_revoke_fixture(Path::new(&env::var_os(ROOT_ENV).unwrap()));
+            return;
+        }
+        run_revoke_unknown_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let prepare = child_test_mode(
+        "revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery",
+        temporary.path(),
+        None,
+        "prepare",
+    );
+    assert!(
+        prepare.status.success(),
+        "fixture setup failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&prepare.stdout),
+        String::from_utf8_lossy(&prepare.stderr)
+    );
+    let setup = read_revoke_fixture(temporary.path());
+    let output = child_test(
+        "revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery",
+        temporary.path(),
+        Some("carrier-confirmation"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: RevokeUnknownResult = load_result(temporary.path());
+    assert_ne!(result.exit_code, Some(0));
+    assert_ne!(result.before, result.after);
+    assert!(
+        result.stderr.contains("publication outcome unknown")
+            && result.stderr.contains("stop automatic sync")
+            && result.stderr.contains("before any push")
+            && result.stderr.contains(&format!(
+                "git-e2ee verify private --expect {} --key {}",
+                result.after,
+                setup.key_path.display()
+            )),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("run git fetch"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn public_revoke_api_unknown_error_gives_safe_recovery_guidance() {
+    if let Some(mode) = env::var_os(WORKER_ENV) {
+        if mode == "prepare" {
+            prepare_revoke_fixture(Path::new(&env::var_os(ROOT_ENV).unwrap()));
+            return;
+        }
+        run_api_revoke_unknown_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let prepare = child_test_mode(
+        "public_revoke_api_unknown_error_gives_safe_recovery_guidance",
+        temporary.path(),
+        None,
+        "prepare",
+    );
+    assert!(
+        prepare.status.success(),
+        "fixture setup failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&prepare.stdout),
+        String::from_utf8_lossy(&prepare.stderr)
+    );
+    let output = child_test(
+        "public_revoke_api_unknown_error_gives_safe_recovery_guidance",
+        temporary.path(),
+        Some("carrier-confirmation"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: ApiRevokeUnknownResult = load_result(temporary.path());
+    assert_ne!(result.before, result.after);
+    assert!(
+        result.error.contains("publication outcome unknown")
+            && result.error.contains("stop automatic sync")
+            && result.error.contains("git-e2ee verify <target> --expect")
+            && result.error.contains("same target and --key <path>")
+            && result.error.contains("before any push"),
+        "{}",
+        result.error
+    );
+    assert!(!result.error.contains("run git fetch"), "{}", result.error);
 }
 
 #[test]
