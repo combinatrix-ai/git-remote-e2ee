@@ -6,7 +6,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use git_remote_e2ee::continuity::default_state_dir;
 use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
-use git_remote_e2ee::error::{PublicationUnknown, PublishedContinuityFloorNotSaved};
+use git_remote_e2ee::error::{
+    PublicationUnknown, PublishedContinuityFloorNotSaved, PublishedRevocationFloorNotSaved,
+};
 use git_remote_e2ee::git::ensure_sha1_inner_repository;
 use git_remote_e2ee::gitcmd::GitRepository;
 use git_remote_e2ee::policy::{DeviceRoles, validate_device_label};
@@ -79,6 +81,8 @@ enum Command {
     /// Check the whole manifest chain and every pack
     Verify {
         target: String,
+        #[arg(long)]
+        expect: Option<String>,
         #[arg(long)]
         key: Option<PathBuf>,
     },
@@ -266,8 +270,13 @@ macro_rules! with_repository {
 fn main() {
     if let Err(error) = run() {
         let message = error
-            .downcast_ref::<PublishedContinuityFloorNotSaved>()
+            .downcast_ref::<PublishedRevocationFloorNotSaved>()
             .map(ToString::to_string)
+            .or_else(|| {
+                error
+                    .downcast_ref::<PublishedContinuityFloorNotSaved>()
+                    .map(ToString::to_string)
+            })
             .or_else(|| {
                 error
                     .downcast_ref::<PublicationUnknown>()
@@ -394,14 +403,23 @@ fn run() -> Result<()> {
                 println!("added remote {}", safe_diagnostic(&name));
             }
         }
-        Command::Verify { target, key } => {
+        Command::Verify {
+            target,
+            expect,
+            key,
+        } => {
             let local = GitRepository::from_environment()?;
             let target = Target::resolve(&target, key, local.as_ref())?;
             let checkout = checkout_for_target(local.as_ref(), &target)?;
-            let manifest = with_repository!(&target, |repository| match checkout {
-                Some(checkout) => repository.verify_ciphertext_in_checkout(checkout)?,
-                None => repository.verify_ciphertext()?,
-            });
+            let manifest =
+                with_repository!(&target, |repository| match (checkout, expect.as_deref(),) {
+                    (Some(checkout), Some(expected)) => {
+                        repository.verify_ciphertext_expect_in_checkout(checkout, expected)?
+                    }
+                    (None, Some(expected)) => repository.verify_ciphertext_expect(expected)?,
+                    (Some(checkout), None) => repository.verify_ciphertext_in_checkout(checkout)?,
+                    (None, None) => repository.verify_ciphertext()?,
+                });
             println!(
                 "verified generation {} ({} refs, {} packs)",
                 manifest.generation,
@@ -472,12 +490,29 @@ fn run() -> Result<()> {
             key,
         } => {
             let local = GitRepository::from_environment()?;
+            let target_name = target.clone();
             let target = Target::resolve(&target, key, local.as_ref())?;
             let checkout = checkout_for_target(local.as_ref(), &target)?;
-            let (manifest, policy) = with_repository!(&target, |repository| match checkout {
-                Some(checkout) => repository.revoke_device_in_checkout(checkout, &device_id)?,
-                None => repository.revoke_device(&device_id)?,
+            let result = with_repository!(&target, |repository| match checkout {
+                Some(checkout) => repository.revoke_device_in_checkout(checkout, &device_id),
+                None => repository.revoke_device(&device_id),
             });
+            let (manifest, policy) = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(floor_error) =
+                        error.downcast_ref::<PublishedContinuityFloorNotSaved>()
+                    {
+                        return Err(PublishedRevocationFloorNotSaved {
+                            manifest_id: floor_error.manifest_id.clone(),
+                            target: safe_diagnostic(&target_name),
+                            source: error,
+                        }
+                        .into());
+                    }
+                    return Err(error);
+                }
+            };
             println!("revoked {device_id}; manifest {manifest}; policy {policy}");
         }
         Command::DeviceList { target, key } => {

@@ -1,3 +1,5 @@
+#![cfg(debug_assertions)]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +8,7 @@ use std::process::{Command, Output};
 use git_remote_e2ee::crypto::KeyFile;
 use git_remote_e2ee::policy::DeviceRoles;
 use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::{GitStorage, Storage};
+use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 
 const WORKER_ENV: &str = "REVIEW_PUBLICATION_WORKER";
 const ROOT_ENV: &str = "REVIEW_PUBLICATION_ROOT";
@@ -29,7 +31,15 @@ struct PushResult {
 struct RevokeResult {
     exit_code: Option<i32>,
     stderr: String,
+    before: String,
     after: String,
+    stale_verify_exit_code: Option<i32>,
+    stale_verify_stderr: String,
+    floor_after_stale_verify: String,
+    current_verify_exit_code: Option<i32>,
+    current_verify_stdout: String,
+    floor_head: String,
+    checkout_binding_head: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -38,6 +48,12 @@ struct CliBookkeepingResult {
     stdout: String,
     stderr: String,
     after: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DirectoryPublicationResult {
+    manifest_id: String,
+    storage_head: String,
 }
 
 struct PushSetup {
@@ -200,20 +216,15 @@ fn run_push_worker(retry: bool) {
 fn run_revoke_worker() {
     let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
     fs::create_dir_all(&root).unwrap();
-    let carrier = root.join("carrier.git");
-    git(&root, &["init", "--bare", "-q", carrier.to_str().unwrap()]);
-    let key_path = root.join("repository.key.json");
-    let owner = KeyFile::generate();
-    owner.write_new(&key_path).unwrap();
-    let state_home = root.join("state");
-    let cache = root.join("carrier-cache");
+    let setup = setup_push(&root);
+    let owner = KeyFile::read(&setup.key_path).unwrap();
     let repository = EncryptedRepository::new(
-        GitStorage::open_trusted_local(carrier.to_str().unwrap()).unwrap(),
+        GitStorage::open_trusted_local(setup.carrier.to_str().unwrap()).unwrap(),
         owner.clone(),
-        state_home.join("git-e2ee"),
+        setup.state_home.join("git-e2ee"),
     );
-    repository.initialize("owner").unwrap();
     let reader = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
+    let reader_id = reader.device_id().unwrap();
     repository
         .add_device(
             reader.public_device().unwrap(),
@@ -222,37 +233,115 @@ fn run_revoke_worker() {
         )
         .unwrap();
 
-    let target = format!("e2ee::trusted-local:{}", carrier.display());
+    let before = current_storage_head(&setup);
+    let old_carrier_tip = git(
+        &root,
+        &[
+            "--git-dir",
+            setup.carrier.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main",
+        ],
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
-        .current_dir(&root)
-        .args([
-            "device-revoke",
-            &target,
-            &reader.device_id().unwrap(),
-            "--key",
-            key_path.to_str().unwrap(),
-        ])
-        .env("XDG_STATE_HOME", &state_home)
+        .current_dir(&setup.source)
+        .args(["device-revoke", "private", &reader_id, "--key"])
+        .arg(&setup.key_path)
+        .env("XDG_STATE_HOME", &setup.state_home)
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("GIT_REMOTE_E2EE_CACHE_DIR", &cache)
+        .env("GIT_REMOTE_E2EE_CACHE_DIR", &setup.cache)
         .env(FAILPOINT_ENV, "continuity-floor")
         .output()
         .unwrap();
-    let after = GitStorage::open_trusted_local(carrier.to_str().unwrap())
+    let after = current_storage_head(&setup);
+    let published_carrier_tip = git(
+        &root,
+        &[
+            "--git-dir",
+            setup.carrier.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main",
+        ],
+    );
+    git(
+        &root,
+        &[
+            "--git-dir",
+            setup.carrier.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/main",
+            &old_carrier_tip,
+        ],
+    );
+    let stale_verify = verify_expected(&setup, &after);
+    let repository_root = owner.repository_root.clone();
+    let floor_path = setup
+        .state_home
+        .join("git-e2ee")
+        .join(&repository_root)
+        .join("continuity.json");
+    let floor_after_stale_verify = serde_json::from_slice::<serde_json::Value>(
+        &fs::read(&floor_path).unwrap(),
+    )
+    .unwrap()["head_id"]
+        .as_str()
         .unwrap()
-        .read_head()
-        .unwrap()
-        .unwrap();
+        .to_owned();
+    git(
+        &root,
+        &[
+            "--git-dir",
+            setup.carrier.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/main",
+            &published_carrier_tip,
+            &old_carrier_tip,
+        ],
+    );
+    let current_verify = verify_expected(&setup, &after);
+    let floor =
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&floor_path).unwrap()).unwrap();
+    let progress: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            setup
+                .source
+                .join(".git/git-remote-e2ee")
+                .join(&repository_root)
+                .join("progress.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     fs::write(
         result_path(&root),
         serde_json::to_vec(&RevokeResult {
             exit_code: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            before,
             after,
+            stale_verify_exit_code: stale_verify.status.code(),
+            stale_verify_stderr: String::from_utf8_lossy(&stale_verify.stderr).into_owned(),
+            floor_after_stale_verify,
+            current_verify_exit_code: current_verify.status.code(),
+            current_verify_stdout: String::from_utf8_lossy(&current_verify.stdout).into_owned(),
+            floor_head: floor["head_id"].as_str().unwrap().to_owned(),
+            checkout_binding_head: progress["binding"]["head_id"].as_str().unwrap().to_owned(),
         })
         .unwrap(),
     )
     .unwrap();
+}
+
+fn verify_expected(setup: &PushSetup, expected_id: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
+        .current_dir(&setup.source)
+        .args(["verify", "private", "--expect", expected_id, "--key"])
+        .arg(&setup.key_path)
+        .env("XDG_STATE_HOME", &setup.state_home)
+        .env("XDG_CONFIG_HOME", setup.root.join("config"))
+        .env("GIT_REMOTE_E2EE_CACHE_DIR", &setup.cache)
+        .output()
+        .unwrap()
 }
 
 fn run_cli_bookkeeping_worker() {
@@ -298,6 +387,80 @@ fn run_cli_bookkeeping_worker() {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             after,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_add_floor_failure_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let setup = setup_push(&root);
+    let owner = KeyFile::read(&setup.key_path).unwrap();
+    let reader = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
+    let reader_id = reader.device_id().unwrap();
+    let public_path = root.join("reader.public.json");
+    reader
+        .public_device()
+        .unwrap()
+        .write_new(&public_path)
+        .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
+        .current_dir(&setup.source)
+        .args([
+            "device-add",
+            "private",
+            public_path.to_str().unwrap(),
+            "--label",
+            "reader",
+            "--expected-device-id",
+            &reader_id,
+            "--role",
+            "read",
+            "--key",
+        ])
+        .arg(&setup.key_path)
+        .env("XDG_STATE_HOME", &setup.state_home)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("GIT_REMOTE_E2EE_CACHE_DIR", &setup.cache)
+        .env(FAILPOINT_ENV, "continuity-floor")
+        .output()
+        .unwrap();
+    let after = current_storage_head(&setup);
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&CliBookkeepingResult {
+            exit_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            after,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_directory_lock_release_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let storage_path = root.join("directory-storage");
+    let key = KeyFile::generate();
+    let manifest_id = EncryptedRepository::new(
+        FilesystemStorage::new(&storage_path),
+        key,
+        root.join("state/git-e2ee"),
+    )
+    .initialize("owner")
+    .unwrap();
+    let storage_head = FilesystemStorage::new(storage_path)
+        .read_head()
+        .unwrap()
+        .unwrap();
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&DirectoryPublicationResult {
+            manifest_id,
+            storage_head,
         })
         .unwrap(),
     )
@@ -392,6 +555,44 @@ fn uncertain_publication_reports_unknown() {
 }
 
 #[test]
+fn spawned_carrier_push_wait_error_is_unknown_with_candidate_id() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_push_worker(false);
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "spawned_carrier_push_wait_error_is_unknown_with_candidate_id",
+        temporary.path(),
+        Some("carrier-push-wait"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: PushResult = load_result(temporary.path());
+    assert_ne!(result.exit_code, Some(0), "{}", result.stdout);
+    let candidate_id = result
+        .stderr
+        .split("fetch to see whether ")
+        .nth(1)
+        .and_then(|suffix| suffix.split_once(" was published"))
+        .map(|(id, _)| id)
+        .expect(&result.stderr);
+    assert_eq!(candidate_id.len(), 64, "{}", result.stderr);
+    assert!(
+        candidate_id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{}",
+        result.stderr
+    );
+    assert_ne!(candidate_id, result.before);
+    assert!(result.stderr.contains("publication outcome unknown"));
+}
+
+#[test]
 fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
     if env::var_os(WORKER_ENV).is_some() {
         run_revoke_worker();
@@ -413,13 +614,33 @@ fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
     let result: RevokeResult = load_result(temporary.path());
     assert_ne!(result.exit_code, Some(0));
     assert!(
-        result.stderr.contains(&format!(
-            "published {}, continuity floor not saved; run git fetch (or git-e2ee verify) to pin it before further pushes",
-            result.after
-        )),
+        result.stderr.contains("stop automatic sync")
+            && result.stderr.contains(&format!(
+                "git-e2ee verify private --expect {}",
+                result.after
+            )),
         "{}",
         result.stderr
     );
+    assert_ne!(result.before, result.after);
+    assert_ne!(result.stale_verify_exit_code, Some(0));
+    assert!(
+        result.stale_verify_stderr.contains(&format!(
+            "expected manifest {} is not on the authenticated storage chain",
+            result.after
+        )),
+        "{}",
+        result.stale_verify_stderr
+    );
+    assert_eq!(result.floor_after_stale_verify, result.before);
+    assert_eq!(result.current_verify_exit_code, Some(0));
+    assert!(
+        result.current_verify_stdout.contains("verified generation"),
+        "{}",
+        result.current_verify_stdout
+    );
+    assert_eq!(result.floor_head, result.after);
+    assert_eq!(result.checkout_binding_head, result.after);
 }
 
 #[test]
@@ -451,6 +672,73 @@ fn admin_bookkeeping_failure_reports_success_with_warning() {
         )),
         "{}",
         result.stderr
+    );
+}
+
+#[test]
+fn device_add_floor_failure_succeeds_with_warning() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_add_floor_failure_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "device_add_floor_failure_succeeds_with_warning",
+        temporary.path(),
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: CliBookkeepingResult = load_result(temporary.path());
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+    assert!(
+        result
+            .stdout
+            .contains(&format!("manifest {}", result.after))
+    );
+    assert!(
+        result.stderr.contains(&format!(
+            "published manifest {}; continuity floor not saved",
+            result.after
+        )),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn directory_lock_release_failure_warns_after_confirmed_publication() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_directory_lock_release_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "directory_lock_release_failure_warns_after_confirmed_publication",
+        temporary.path(),
+        Some("directory-lock-release"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: DirectoryPublicationResult = load_result(temporary.path());
+    assert_eq!(result.manifest_id, result.storage_head);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!(
+            "published manifest {}; directory storage lock release failed",
+            result.manifest_id
+        )),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

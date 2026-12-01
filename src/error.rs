@@ -87,6 +87,17 @@ pub struct PublishedContinuityFloorNotSaved {
     pub source: anyhow::Error,
 }
 
+#[derive(Debug, Error)]
+#[error(
+    "published {manifest_id}, continuity floor not saved; stop automatic sync and run exactly `git-e2ee verify {target} --expect {manifest_id}` before further pushes"
+)]
+pub struct PublishedRevocationFloorNotSaved {
+    pub manifest_id: String,
+    pub target: String,
+    #[source]
+    pub source: anyhow::Error,
+}
+
 // Release builds compile the failpoint out, so the variable cannot make a
 // shipped binary misreport a publication.
 #[cfg(debug_assertions)]
