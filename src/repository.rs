@@ -415,6 +415,8 @@ impl<S: Storage> EncryptedRepository<S> {
         let (policy, policy_bytes) = PolicyState::genesis(&self.key, owner_label)?;
         let generation_key = random_key();
         let genesis = Manifest::genesis(self.key.repository_root.clone(), &policy, policy_bytes);
+        policy.validate_genesis(&self.key.repository_root)?;
+        genesis.validate_genesis(&policy)?;
         let id = self.seal_and_store_manifest(
             None,
             &policy,
