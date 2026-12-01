@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
@@ -2307,15 +2308,21 @@ fn git_text_with_object_directory(
     args: &[&str],
 ) -> Result<String> {
     let (name, email) = CARRIER_IDENTITY;
-    let output = GitRepository::owned_work_tree(repo)
-        .git()
+    let mut command = GitRepository::owned_work_tree(repo).git();
+    command
         .env("GIT_OBJECT_DIRECTORY", object_directory)
         .env("GIT_AUTHOR_NAME", name)
         .env("GIT_AUTHOR_EMAIL", email)
         .env("GIT_COMMITTER_NAME", name)
-        .env("GIT_COMMITTER_EMAIL", email)
-        .args(args)
-        .output()?;
+        .env("GIT_COMMITTER_EMAIL", email);
+    if args.first() == Some(&"commit-tree") {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let date = format!("{timestamp} +0000");
+        command
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date);
+    }
+    let output = command.args(args).output()?;
     ensure_git_success(&output, &format!("git {}", args.join(" ")))?;
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }

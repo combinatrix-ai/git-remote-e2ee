@@ -48,6 +48,9 @@ type HpkeKdf = HkdfSha256;
 type HpkeAead = ChaCha20Poly1305;
 
 pub type SecretKey = Zeroizing<[u8; 32]>;
+type KeyJsonBuffer = Zeroizing<Vec<u8>>;
+type PrivateKeyByteBuffer = Zeroizing<Vec<u8>>;
+type SigningPrivateKeyBytes = Zeroizing<[u8; 32]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -82,6 +85,12 @@ impl KeyFile {
         let signing_key = SigningKey::generate(&mut OsRng);
         let mut rng = StdRng::from_os_rng();
         let (wrapping_private, wrapping_public) = HpkeKem::gen_keypair(&mut rng);
+        let signing_private_bytes: SigningPrivateKeyBytes = Zeroizing::new(signing_key.to_bytes());
+        let mut wrapping_private_bytes = PrivateKeyByteBuffer::new(vec![
+            0_u8;
+            <<HpkeKem as Kem>::PrivateKey as Serializable>::size()
+        ]);
+        wrapping_private.write_exact(wrapping_private_bytes.as_mut_slice());
         let repository_root = repository_root_for_public_keys(
             &signing_key.verifying_key().to_bytes(),
             wrapping_public.to_bytes().as_slice(),
@@ -89,8 +98,8 @@ impl KeyFile {
         Self {
             format_version: 3,
             repository_root,
-            signing_private_key: BASE64.encode(signing_key.to_bytes()),
-            wrapping_private_key: BASE64.encode(wrapping_private.to_bytes()),
+            signing_private_key: BASE64.encode(signing_private_bytes.as_ref()),
+            wrapping_private_key: BASE64.encode(wrapping_private_bytes.as_slice()),
         }
     }
 
@@ -99,16 +108,22 @@ impl KeyFile {
         let signing_key = SigningKey::generate(&mut OsRng);
         let mut rng = StdRng::from_os_rng();
         let (wrapping_private, _) = HpkeKem::gen_keypair(&mut rng);
+        let signing_private_bytes: SigningPrivateKeyBytes = Zeroizing::new(signing_key.to_bytes());
+        let mut wrapping_private_bytes = PrivateKeyByteBuffer::new(vec![
+            0_u8;
+            <<HpkeKem as Kem>::PrivateKey as Serializable>::size()
+        ]);
+        wrapping_private.write_exact(wrapping_private_bytes.as_mut_slice());
         Ok(Self {
             format_version: 3,
             repository_root,
-            signing_private_key: BASE64.encode(signing_key.to_bytes()),
-            wrapping_private_key: BASE64.encode(wrapping_private.to_bytes()),
+            signing_private_key: BASE64.encode(signing_private_bytes.as_ref()),
+            wrapping_private_key: BASE64.encode(wrapping_private_bytes.as_slice()),
         })
     }
 
     pub fn write_new(&self, path: &Path) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let bytes: KeyJsonBuffer = Zeroizing::new(serde_json::to_vec_pretty(self)?);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -138,7 +153,7 @@ impl KeyFile {
                 )
             }
         }
-        let mut bytes = Zeroizing::new(Vec::new());
+        let mut bytes = KeyJsonBuffer::new(Vec::new());
         file.read_to_end(&mut bytes)
             .with_context(|| format!("read key file {}", path.display()))?;
         let key: Self = serde_json::from_slice(&bytes).context("parse key file")?;
@@ -198,24 +213,31 @@ impl KeyFile {
             )
             .map_err(|_| anyhow::anyhow!("device is not able to unwrap the generation key"))?,
         );
-        let key = plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid generation key length"))?;
-        Ok(Zeroizing::new(key))
+        let key: SecretKey = Zeroizing::new(
+            plaintext
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid generation key length"))?,
+        );
+        Ok(key)
     }
 
     fn signing_key(&self) -> Result<SigningKey> {
-        let bytes: [u8; 32] = BASE64
-            .decode(&self.signing_private_key)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid signing key length"))?;
+        let encoded_bytes: PrivateKeyByteBuffer =
+            Zeroizing::new(BASE64.decode(&self.signing_private_key)?);
+        let bytes: SigningPrivateKeyBytes = Zeroizing::new(
+            encoded_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid signing key length"))?,
+        );
         Ok(SigningKey::from_bytes(&bytes))
     }
 
     fn wrapping_private_key(&self) -> Result<<HpkeKem as Kem>::PrivateKey> {
-        let bytes = BASE64.decode(&self.wrapping_private_key)?;
-        <HpkeKem as Kem>::PrivateKey::from_bytes(&bytes)
+        let bytes: PrivateKeyByteBuffer =
+            Zeroizing::new(BASE64.decode(&self.wrapping_private_key)?);
+        <HpkeKem as Kem>::PrivateKey::from_bytes(bytes.as_slice())
             .map_err(|_| anyhow::anyhow!("invalid HPKE private key"))
     }
 }
@@ -892,6 +914,64 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn private_key_buffers_zeroize_on_success_and_error() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+        assert_zeroize_on_drop::<KeyJsonBuffer>();
+        assert_zeroize_on_drop::<PrivateKeyByteBuffer>();
+        assert_zeroize_on_drop::<SigningPrivateKeyBytes>();
+
+        let key = KeyFile::generate();
+        {
+            let _signing_key = key.signing_key().unwrap();
+            let _wrapping_key = key.wrapping_private_key().unwrap();
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let error_path = temporary.path().join("missing/key.json");
+        assert!(key.write_new(&error_path).is_err());
+
+        let malformed_signing = KeyFile {
+            format_version: 3,
+            repository_root: key.repository_root.clone(),
+            signing_private_key: BASE64.encode([0_u8; 31]),
+            wrapping_private_key: key.wrapping_private_key.clone(),
+        };
+        assert!(malformed_signing.signing_key().is_err());
+
+        let malformed_wrapping = KeyFile {
+            format_version: 3,
+            repository_root: key.repository_root.clone(),
+            signing_private_key: key.signing_private_key.clone(),
+            wrapping_private_key: BASE64.encode([0_u8; 31]),
+        };
+        assert!(malformed_wrapping.wrapping_private_key().is_err());
+    }
+
+    #[test]
+    fn key_v3_roundtrips_after_hardening() {
+        let temporary = tempfile::tempdir().unwrap();
+        let key = KeyFile::generate();
+        let path = temporary.path().join("repository.key.json");
+        key.write_new(&path).unwrap();
+
+        let serialized: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(serialized["format_version"], 3);
+        assert_eq!(serialized.as_object().unwrap().len(), 4);
+
+        let restored = KeyFile::read(&path).unwrap();
+        assert_eq!(restored.format_version, 3);
+        assert_eq!(restored.repository_root, key.repository_root);
+        assert_eq!(restored.signing_private_key, key.signing_private_key);
+        assert_eq!(restored.wrapping_private_key, key.wrapping_private_key);
+        assert_eq!(
+            restored.public_device().unwrap(),
+            key.public_device().unwrap()
+        );
+    }
 
     fn pack_bytes(size: usize) -> Vec<u8> {
         (0..size).map(|index| (index % 251) as u8).collect()
