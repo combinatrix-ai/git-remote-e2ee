@@ -170,15 +170,13 @@ fn returning_client_authenticates_only_the_new_manifest_segment() {
 fn import_after_list_reads_only_the_unimported_generations() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
-    let destination = temporary.path().join("destination");
     initialize_git(&source);
-    initialize_git(&destination);
     let owner = KeyFile::generate();
     let storage = temporary.path().join("storage");
     let writer = EncryptedRepository::new(
         FilesystemStorage::new(&storage),
         owner.clone(),
-        temporary.path().join("writer-state"),
+        support::state_dir(),
     );
     writer.initialize("owner").unwrap();
     let push = |value: &str| {
@@ -192,36 +190,66 @@ fn import_after_list_reads_only_the_unimported_generations() {
                     force: false,
                 },
             )
-            .unwrap();
+            .unwrap()
     };
     push("one\n");
-    let reads = Arc::new(AtomicUsize::new(0));
-    let reader = EncryptedRepository::new(
-        CountingManifestStorage {
-            inner: FilesystemStorage::new(&storage),
-            reads: reads.clone(),
-        },
-        owner,
-        temporary.path().join("reader-state"),
-    );
-    let checkout = GitRepository::open(&destination).unwrap();
-    reader.fetch_into(&checkout, "e2ee").unwrap();
+    let packs_before_second = pack_object_paths(&storage);
     push("two\n");
+    let packs_after_second = pack_object_paths(&storage);
+    let second_generation_pack = packs_after_second
+        .into_iter()
+        .find(|path| !packs_before_second.contains(path))
+        .expect("generation two should publish a new pack");
     push("three\n");
 
-    // The helper's `list` moves the machine floor to the newest head before
-    // Git asks for the packs.
-    reader.observe_manifest(&checkout).unwrap();
-    reads.store(0, Ordering::SeqCst);
-    let latest = reader.import_packs(&checkout).unwrap();
-    assert_eq!(latest.generation, 3);
-    // The anchored head, then the one unimported predecessor: no genesis walk.
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
-    reader.fetch_into(&checkout, "e2ee").unwrap();
+    let checkout = GitRepository::open(&source).unwrap();
+    let observed = writer.observe_manifest(&checkout).unwrap();
+    assert_eq!(observed.generation, 3);
+    assert_eq!(progress(&source)["imported_generation"], 3);
     assert_eq!(
-        git(&destination, &["show", "refs/remotes/e2ee/main:note.md"]),
-        "three"
+        progress(&source)["verified_refs"]["refs/heads/main"],
+        observed.refs["refs/heads/main"]
     );
+
+    fs::remove_file(second_generation_pack).unwrap();
+    let external = temporary.path().join("external");
+    git(&source, &["clone", "-q", ".", external.to_str().unwrap()]);
+    git(&external, &["config", "user.name", "E2EE Git Test"]);
+    git(
+        &external,
+        &["config", "user.email", "git-remote-e2ee@example.invalid"],
+    );
+    commit(&external, "four\n", "four");
+    let external_writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        owner,
+        temporary.path().join("external-state"),
+    );
+    external_writer
+        .push_ref(
+            &GitRepository::open(&external).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+
+    let latest = writer.fetch_into(&checkout, "e2ee").unwrap();
+    assert_eq!(latest.generation, 4);
+    assert_eq!(
+        git(&source, &["show", "refs/remotes/e2ee/main:note.md"]),
+        "four"
+    );
+}
+
+fn pack_object_paths(root: &Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(root.join("packs"))
+        .unwrap()
+        .flat_map(|prefix| fs::read_dir(prefix.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect()
 }
 
 #[test]
@@ -261,7 +289,8 @@ fn anchorless_floor_from_an_earlier_release_is_checked_and_upgraded() {
     repository.list_devices().unwrap();
     let upgraded: serde_json::Value =
         serde_json::from_slice(&fs::read(&floor_path).unwrap()).unwrap();
-    assert_eq!(upgraded["format_version"], 2);
+    assert_eq!(upgraded["format_version"], 3);
+    assert_eq!(upgraded["floor_id"].as_str().unwrap().len(), 32);
     assert_eq!(upgraded["head_id"], current["head_id"]);
     assert!(upgraded["anchor_manifest"].is_object());
     assert!(upgraded["anchor_policy"].is_array());
@@ -939,7 +968,9 @@ fn authenticated_revocation_is_pinned_even_when_an_earlier_pack_is_missing() {
         .unwrap();
         assert_eq!(floor["head_id"], revocation);
     }
-    assert!(!state_dir(&destination).join("progress.json").exists());
+    let progress = progress(&destination);
+    assert_eq!(progress["binding"]["head_id"], revocation);
+    assert!(progress["imported_generation"].is_null());
 
     fs::write(remote.join("HEAD"), format!("{pre_revocation}\n")).unwrap();
     assert!(verifier.current_manifest().is_err());
@@ -1827,7 +1858,9 @@ fn late_stream_authentication_failure_pins_the_head_but_not_refs_or_progress() {
     )
     .unwrap();
     assert_eq!(floor["head_id"], head);
-    assert!(!state_dir(&destination).join("progress.json").exists());
+    let progress = progress(&destination);
+    assert_eq!(progress["binding"]["head_id"], head);
+    assert!(progress["imported_generation"].is_null());
     let output = Command::new("git")
         .arg("-C")
         .arg(&destination)
@@ -1920,6 +1953,16 @@ fn rejects_same_generation_manifest_fork_after_fetch_pins_history() {
         .fetch_into(&GitRepository::open(&destination).unwrap(), "encrypted")
         .unwrap();
 
+    let fork_source = temporary.path().join("fork-source");
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            fork_source.to_str().unwrap(),
+        ],
+    );
     let fork = EncryptedRepository::new(
         FilesystemStorage::new(&fork_path),
         key,
@@ -1928,7 +1971,7 @@ fn rejects_same_generation_manifest_fork_after_fetch_pins_history() {
     fork.initialize("owner").unwrap();
     let fork_head = fork
         .push_ref(
-            &GitRepository::open(&source).unwrap(),
+            &GitRepository::open(&fork_source).unwrap(),
             "refs/heads/main",
             RefChange::Update {
                 source: "refs/heads/main",
@@ -1949,10 +1992,12 @@ fn rejects_same_generation_manifest_fork_after_fetch_pins_history() {
 fn recovery_pins_an_authenticated_revocation_even_when_a_pack_is_missing() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
-    let destination = temporary.path().join("destination");
+    let valid_destination = temporary.path().join("valid-destination");
+    let missing_destination = temporary.path().join("missing-destination");
     let remote = temporary.path().join("remote");
     initialize_git(&source);
-    initialize_git(&destination);
+    initialize_git(&valid_destination);
+    initialize_git(&missing_destination);
 
     let owner = KeyFile::generate();
     let reader = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
@@ -1995,7 +2040,7 @@ fn recovery_pins_an_authenticated_revocation_even_when_a_pack_is_missing() {
     writer.revoke_device(&reader.device_id().unwrap()).unwrap();
     let (revocation, manifest) = writer.current_manifest().unwrap();
     let report = valid_observer
-        .recover(&GitRepository::open(&destination).unwrap())
+        .recover(&GitRepository::open(&valid_destination).unwrap())
         .unwrap();
     assert_eq!(report.classification, RecoveryClass::Valid);
     assert_eq!(report.floor_id.as_deref(), Some(revocation.as_str()));
@@ -2003,7 +2048,7 @@ fn recovery_pins_an_authenticated_revocation_even_when_a_pack_is_missing() {
 
     fs::remove_file(remote.join("packs").join(&pack_id[..2]).join(pack_id)).unwrap();
     let report = missing_observer
-        .recover(&GitRepository::open(&destination).unwrap())
+        .recover(&GitRepository::open(&missing_destination).unwrap())
         .unwrap();
     assert_eq!(report.classification, RecoveryClass::Unavailable);
     assert_eq!(report.floor_id.as_deref(), Some(revocation.as_str()));
@@ -2599,8 +2644,26 @@ fn deletion_and_tag_publication_race_with_exactly_one_cas_winner() {
         temporary.path().join("deleter-machine"),
     );
     let tagger = EncryptedRepository::new(storage, key, temporary.path().join("tagger-machine"));
-    let deletion_repo = source.clone();
-    let tag_repo = source.clone();
+    let deletion_repo = temporary.path().join("deletion-checkout");
+    let tag_repo = temporary.path().join("tag-checkout");
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            deletion_repo.to_str().unwrap(),
+        ],
+    );
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            tag_repo.to_str().unwrap(),
+        ],
+    );
     let deletion = thread::spawn(move || {
         deleter.push_ref(
             &GitRepository::open(&deletion_repo).unwrap(),
@@ -2878,7 +2941,16 @@ fn push_batch_that_loses_the_compare_and_swap_publishes_none_of_its_refs() {
     git(&source, &["branch", "feature"]);
     git(&source, &["tag", "-f", "v1"]);
 
-    let competitor_source = source.clone();
+    let competitor_source = temporary.path().join("competitor-source");
+    git(
+        temporary.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            competitor_source.to_str().unwrap(),
+        ],
+    );
     let competitor = EncryptedRepository::new(
         FilesystemStorage::new(&remote_path),
         key.clone(),

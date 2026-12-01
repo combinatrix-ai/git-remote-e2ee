@@ -135,6 +135,7 @@ enum Command {
 struct Target {
     storage: StorageUrl,
     key: PathBuf,
+    resolved_remote: bool,
 }
 
 impl Target {
@@ -151,6 +152,7 @@ impl Target {
             }
             _ => None,
         };
+        let resolved_remote = configured.is_some();
         let (url, configured_key) = match (configured, repository) {
             (Some(url), Some(repository)) if url.starts_with("e2ee::") => {
                 let key = git_config(repository, &format!("remote.{target}.e2ee-key"), true)?;
@@ -176,8 +178,57 @@ impl Target {
         Ok(Self {
             storage: StorageUrl::parse(&url)?,
             key,
+            resolved_remote,
         })
     }
+}
+
+fn checkout_for_target<'a>(
+    local: Option<&'a GitRepository>,
+    target: &Target,
+) -> Result<Option<&'a GitRepository>> {
+    let Some(local) = local else {
+        return Ok(None);
+    };
+    if target.resolved_remote {
+        return Ok(Some(local));
+    }
+    let target_root = KeyFile::read(&target.key)?.repository_root.clone();
+    let progress_path = local
+        .git_dir()
+        .join("git-remote-e2ee")
+        .join(&target_root)
+        .join("progress.json");
+    match std::fs::symlink_metadata(&progress_path) {
+        Ok(_) => return Ok(Some(local)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect checkout progress {}", progress_path.display()));
+        }
+    }
+    let output = local.git().args(["remote"]).output()?;
+    if !output.status.success() {
+        bail!("could not list Git remotes in the current checkout")
+    }
+    for remote_name in String::from_utf8(output.stdout)?.lines() {
+        let Some(url) = git_config(local, &format!("remote.{remote_name}.url"), false)? else {
+            continue;
+        };
+        if !url.starts_with("e2ee::") {
+            continue;
+        }
+        let Some(key_path) = git_config(local, &format!("remote.{remote_name}.e2ee-key"), true)?
+        else {
+            continue;
+        };
+        if KeyFile::read(&PathBuf::from(key_path))
+            .is_ok_and(|remote_key| remote_key.repository_root == target_root)
+        {
+            return Ok(Some(local));
+        }
+    }
+    Ok(None)
 }
 
 /// Opens the target's storage with its key and evaluates `$body` with the
@@ -288,8 +339,12 @@ fn run() -> Result<()> {
                 let target = Target {
                     storage,
                     key: std::path::absolute(key)?,
+                    resolved_remote: false,
                 };
-                let outcome = with_repository!(&target, |repository| repository.initialize(&label));
+                let outcome = with_repository!(&target, |repository| match &local {
+                    Some(local) => repository.initialize_in_checkout(local, &label),
+                    None => repository.initialize(&label),
+                });
                 Ok((target, outcome))
             })();
             let target = match attempt {
@@ -326,10 +381,13 @@ fn run() -> Result<()> {
             }
         }
         Command::Verify { target, key } => {
-            let target =
-                Target::resolve(&target, key, GitRepository::from_environment()?.as_ref())?;
-            let manifest =
-                with_repository!(&target, |repository| repository.verify_ciphertext()?);
+            let local = GitRepository::from_environment()?;
+            let target = Target::resolve(&target, key, local.as_ref())?;
+            let checkout = checkout_for_target(local.as_ref(), &target)?;
+            let manifest = with_repository!(&target, |repository| match checkout {
+                Some(checkout) => repository.verify_ciphertext_in_checkout(checkout)?,
+                None => repository.verify_ciphertext()?,
+            });
             println!(
                 "verified generation {} ({} refs, {} packs)",
                 manifest.generation,
@@ -373,8 +431,9 @@ fn run() -> Result<()> {
             role,
             key,
         } => {
-            let target =
-                Target::resolve(&target, key, GitRepository::from_environment()?.as_ref())?;
+            let local = GitRepository::from_environment()?;
+            let target = Target::resolve(&target, key, local.as_ref())?;
+            let checkout = checkout_for_target(local.as_ref(), &target)?;
             let public = PublicDevice::read(&device)?;
             let device_id = public.device_id.clone();
             if device_id != expected_device_id {
@@ -384,7 +443,12 @@ fn run() -> Result<()> {
             }
             let roles = DeviceRoles::from(role);
             let (manifest, policy) = with_repository!(&target, |repository| {
-                repository.add_device(public, &label, roles)?
+                match checkout {
+                    Some(checkout) => {
+                        repository.add_device_in_checkout(checkout, public, &label, roles)?
+                    }
+                    None => repository.add_device(public, &label, roles)?,
+                }
             });
             println!("added {device_id} ({label}); manifest {manifest}; policy {policy}");
         }
@@ -393,17 +457,24 @@ fn run() -> Result<()> {
             device_id,
             key,
         } => {
-            let target =
-                Target::resolve(&target, key, GitRepository::from_environment()?.as_ref())?;
-            let (manifest, policy) = with_repository!(&target, |repository| repository
-                .revoke_device(&device_id)?);
+            let local = GitRepository::from_environment()?;
+            let target = Target::resolve(&target, key, local.as_ref())?;
+            let checkout = checkout_for_target(local.as_ref(), &target)?;
+            let (manifest, policy) = with_repository!(&target, |repository| match checkout {
+                Some(checkout) => repository.revoke_device_in_checkout(checkout, &device_id)?,
+                None => repository.revoke_device(&device_id)?,
+            });
             println!("revoked {device_id}; manifest {manifest}; policy {policy}");
         }
         Command::DeviceList { target, key } => {
-            let target =
-                Target::resolve(&target, key, GitRepository::from_environment()?.as_ref())?;
+            let local = GitRepository::from_environment()?;
+            let target = Target::resolve(&target, key, local.as_ref())?;
+            let checkout = checkout_for_target(local.as_ref(), &target)?;
             let own_id = KeyFile::read(&target.key)?.device_id()?;
-            let devices = with_repository!(&target, |repository| repository.list_devices()?);
+            let devices = with_repository!(&target, |repository| match checkout {
+                Some(checkout) => repository.list_devices_in_checkout(checkout)?,
+                None => repository.list_devices()?,
+            });
             for device in devices {
                 println!(
                     "{}{}  {}  role={}  status={}",

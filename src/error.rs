@@ -2,6 +2,7 @@
 //! by message text, because messages can carry storage-controlled strings.
 
 use std::io;
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -49,3 +50,15 @@ pub struct BudgetExhausted(pub String);
 #[derive(Debug, Error)]
 #[error("authenticated repository state is invalid")]
 pub struct InvalidState;
+
+#[derive(Debug, Error)]
+#[error(
+    "continuity floor missing for previously used checkout at {path}; restore the correct XDG_STATE_HOME or a floor backup"
+)]
+pub struct MissingContinuityFloor {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Error)]
+#[error("continuity floor does not match this checkout: {0}")]
+pub struct CheckoutFloorMismatch(pub String);
