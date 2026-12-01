@@ -576,11 +576,17 @@ fn print_recovery_report(report: &RecoveryReport) {
 }
 
 fn format_recovery_report(report: &RecoveryReport) -> String {
-    let mut lines = vec![format!(
-        "storage head: {} ({})",
-        report.classification.name(),
-        report.reason
-    )];
+    let mut lines = vec![if report.classification
+        == git_remote_e2ee::repository::RecoveryClass::Valid
+    {
+        "storage head: valid".to_owned()
+    } else {
+        format!(
+            "storage head: {} ({})",
+            report.classification.name(),
+            report.reason
+        )
+    }];
     if let Some(head) = &report.head_id {
         lines.push(format!("head manifest: {head}"));
     }
@@ -614,10 +620,12 @@ fn format_recovery_report(report: &RecoveryReport) -> String {
         lines.push(format!("replay: {replay}"));
     }
     if report.conflict {
-        lines.push("conflict: authenticated descendants form a fork".to_owned());
+        lines.push("conflict: authenticated history contains a fork".to_owned());
     }
-    if let Some(blocked) = &report.blocked_reason {
-        lines.push(format!("recovery refused: {blocked}"));
+    if report.classification != git_remote_e2ee::repository::RecoveryClass::Valid
+        && let Some(limitation) = &report.blocked_reason
+    {
+        lines.push(format!("diagnosis limitation: {limitation}"));
     }
     lines.join("\n")
 }
