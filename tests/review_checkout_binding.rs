@@ -3,11 +3,16 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
-use git_remote_e2ee::crypto::KeyFile;
+use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
 use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{EncryptedRepository, RefChange};
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_remote_e2ee::repository::{
+    EncryptedRepository, PushMode, RecoveryClass, RefChange, RefPush,
+};
+use git_remote_e2ee::storage::{FilesystemStorage, ObjectKind, ObjectStage, Storage};
 use support::PushRef;
 
 fn git_output(repo: &Path, args: &[&str]) -> Output {
@@ -29,6 +34,17 @@ fn git(repo: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn git_e2ee(checkout: &Path, state_home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
+        .current_dir(checkout)
+        .env("XDG_STATE_HOME", state_home)
+        .env("XDG_CONFIG_HOME", state_home.join("config"))
+        .env("GIT_REMOTE_E2EE_CACHE_DIR", state_home.join("cache"))
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn initialize_git(repo: &Path) {
@@ -305,7 +321,8 @@ fn list_only_observation_writes_binding() {
             .join("continuity.json"),
     );
     let progress = read_json(&state_dir(&destination, &key.repository_root).join("progress.json"));
-    assert_eq!(progress["imported_generation"], manifest.generation);
+    assert!(progress["imported_generation"].is_null());
+    assert!(progress["verified_refs"].as_object().unwrap().is_empty());
     assert_binding(&progress, &floor);
 }
 
@@ -557,4 +574,657 @@ fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
     assert_eq!(floor["generation"], 2);
     assert_eq!(progress["format_version"], 3);
     assert_binding(&progress, &floor);
+}
+
+#[test]
+fn admin_cli_in_checkout_refuses_missing_floor() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let checkout = temporary.path().join("checkout");
+    let storage = temporary.path().join("storage");
+    let state_home = temporary.path().join("state-home");
+    let key_path = temporary.path().join("owner.key.json");
+    initialize_git(&source);
+    initialize_git(&checkout);
+
+    let key = KeyFile::generate();
+    key.write_new(&key_path).unwrap();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+
+    let existing = KeyFile::generate_for_repository(key.repository_root.clone()).unwrap();
+    let existing_public_path = temporary.path().join("existing.public.json");
+    existing
+        .public_device()
+        .unwrap()
+        .write_new(&existing_public_path)
+        .unwrap();
+    writer
+        .add_device(
+            PublicDevice::read(&existing_public_path).unwrap(),
+            "existing",
+            git_remote_e2ee::policy::DeviceRoles::reader(),
+        )
+        .unwrap();
+
+    let url = format!("e2ee::dir:{}", storage.display());
+    git(&checkout, &["remote", "add", "origin", &url]);
+    git(
+        &checkout,
+        &[
+            "config",
+            "remote.origin.e2ee-key",
+            key_path.to_str().unwrap(),
+        ],
+    );
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        state_home.join("git-e2ee"),
+    );
+    reader
+        .fetch_into(&GitRepository::open(&checkout).unwrap(), "origin")
+        .unwrap();
+    let original_head = fs::read(storage.join("HEAD")).unwrap();
+    fs::remove_dir_all(state_home.join("git-e2ee")).unwrap();
+
+    let added = KeyFile::generate_for_repository(key.repository_root.clone()).unwrap();
+    let added_public_path = temporary.path().join("added.public.json");
+    added
+        .public_device()
+        .unwrap()
+        .write_new(&added_public_path)
+        .unwrap();
+    let added_id = PublicDevice::read(&added_public_path).unwrap().device_id;
+    let add_output = git_e2ee(
+        &checkout,
+        &state_home,
+        &[
+            "device-add",
+            "origin",
+            added_public_path.to_str().unwrap(),
+            "--label",
+            "added",
+            "--expected-device-id",
+            &added_id,
+            "--role",
+            "read",
+        ],
+    );
+    let revoke_output = git_e2ee(
+        &checkout,
+        &state_home,
+        &["device-revoke", "origin", &added_id],
+    );
+    let list_output = git_e2ee(&checkout, &state_home, &["device-list", "origin"]);
+    let verify_output = git_e2ee(&checkout, &state_home, &["verify", "origin"]);
+    for output in [add_output, revoke_output, list_output, verify_output] {
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("continuity floor missing for previously used checkout"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(storage.join("HEAD")).unwrap(), original_head);
+    }
+
+    let other_storage = temporary.path().join("other-storage");
+    let init_output = git_e2ee(
+        &checkout,
+        &state_home,
+        &[
+            "init",
+            &format!("e2ee::dir:{}", other_storage.display()),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--name",
+            "elsewhere",
+        ],
+    );
+    assert!(!init_output.status.success());
+    assert!(String::from_utf8_lossy(&init_output.stderr).contains("checkout already has progress"));
+    assert!(!other_storage.join("HEAD").exists());
+}
+
+#[test]
+fn legacy_progress_refuses_format3_floor() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let storage = temporary.path().join("storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    let checkout = GitRepository::open(&destination).unwrap();
+    reader.fetch_into(&checkout, "origin").unwrap();
+
+    commit(&source, "generation two\n", "second");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+
+    let progress_path = state_dir(&destination, &key.repository_root).join("progress.json");
+    let mut progress = read_json(&progress_path);
+    progress["format_version"] = 2.into();
+    progress.as_object_mut().unwrap().remove("binding");
+    progress["imported_generation"] = 2.into();
+    fs::write(
+        &progress_path,
+        serde_json::to_vec_pretty(&progress).unwrap(),
+    )
+    .unwrap();
+
+    let error = reader.fetch_into(&checkout, "origin").unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("format-2 checkout progress has no binding"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&progress_path.display().to_string()),
+        "{message}"
+    );
+    assert!(
+        message.contains("re-adopt it as a new checkout of this machine"),
+        "{message}"
+    );
+
+    let floor_path = machine_state
+        .join(&key.repository_root)
+        .join("continuity.json");
+    let mut floor = read_json(&floor_path);
+    floor["format_version"] = 2.into();
+    floor.as_object_mut().unwrap().remove("floor_id");
+    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
+    let error = reader.fetch_into(&checkout, "origin").unwrap_err();
+    assert!(format!("{error:#}").contains("machine floor is only at generation 1"));
+    assert_eq!(read_json(&floor_path)["format_version"], 2);
+
+    progress["imported_generation"] = 1.into();
+    fs::write(
+        &progress_path,
+        serde_json::to_vec_pretty(&progress).unwrap(),
+    )
+    .unwrap();
+    reader.fetch_into(&checkout, "origin").unwrap();
+    let floor = read_json(&floor_path);
+    let progress = read_json(&progress_path);
+    assert_eq!(floor["generation"], 2);
+    assert_binding(&progress, &floor);
+}
+
+#[test]
+fn binding_persists_when_pack_import_fails() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let storage = temporary.path().join("storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let manifest = writer.current_manifest().unwrap().1;
+    let pack_id = manifest.new_packs[0].id.clone();
+    fs::remove_file(storage.join("packs").join(&pack_id[..2]).join(&pack_id)).unwrap();
+
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    let checkout = GitRepository::open(&destination).unwrap();
+    let error = reader.import_packs(&checkout).unwrap_err();
+    assert!(format!("{error:#}").contains("unavailable"));
+
+    let floor = read_json(
+        &machine_state
+            .join(&key.repository_root)
+            .join("continuity.json"),
+    );
+    let progress = read_json(&state_dir(&destination, &key.repository_root).join("progress.json"));
+    assert_binding(&progress, &floor);
+    assert!(progress["imported_generation"].is_null());
+    assert!(progress["verified_refs"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn recover_updates_binding_after_floor_advance() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let storage = temporary.path().join("storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    let checkout = GitRepository::open(&destination).unwrap();
+    reader.fetch_into(&checkout, "origin").unwrap();
+    let imported_before = read_json(
+        &state_dir(&destination, &key.repository_root).join("progress.json"),
+    )["imported_generation"]
+        .clone();
+
+    commit(&source, "generation two\n", "second");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let report = reader.recover(&checkout).unwrap();
+    assert_eq!(report.classification, RecoveryClass::Valid);
+
+    let floor = read_json(
+        &machine_state
+            .join(&key.repository_root)
+            .join("continuity.json"),
+    );
+    let progress = read_json(&state_dir(&destination, &key.repository_root).join("progress.json"));
+    assert_eq!(floor["generation"], 2);
+    assert_binding(&progress, &floor);
+    assert_eq!(progress["imported_generation"], imported_before);
+}
+
+#[test]
+fn legacy_floor_upgrade_reauthenticates_from_genesis() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let storage = temporary.path().join("storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    let genesis_id = writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    reader
+        .fetch_into(&GitRepository::open(&destination).unwrap(), "origin")
+        .unwrap();
+
+    let floor_path = machine_state
+        .join(&key.repository_root)
+        .join("continuity.json");
+    let mut floor = read_json(&floor_path);
+    floor["format_version"] = 2.into();
+    floor.as_object_mut().unwrap().remove("floor_id");
+    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
+    fs::remove_file(
+        storage
+            .join("manifests")
+            .join(&genesis_id[..2])
+            .join(&genesis_id),
+    )
+    .unwrap();
+
+    let error = reader.list_devices().unwrap_err();
+    assert!(format!("{error:#}").contains("unavailable"));
+    let unchanged_floor = read_json(&floor_path);
+    assert_eq!(unchanged_floor["format_version"], 2);
+    assert!(unchanged_floor.get("floor_id").is_none());
+}
+
+#[test]
+fn recover_candidates_require_bound_head() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let storage = temporary.path().join("storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    let checkout = GitRepository::open(&destination).unwrap();
+    reader.fetch_into(&checkout, "origin").unwrap();
+
+    let progress_path = state_dir(&destination, &key.repository_root).join("progress.json");
+    let mut progress = read_json(&progress_path);
+    progress["binding"]["head_id"] = "a".repeat(64).into();
+    fs::write(
+        &progress_path,
+        serde_json::to_vec_pretty(&progress).unwrap(),
+    )
+    .unwrap();
+    fs::write(storage.join("HEAD"), b"invalid-head\n").unwrap();
+
+    let report = reader.recover(&checkout).unwrap();
+    assert_eq!(report.classification, RecoveryClass::Discontinuous);
+    assert!(report.candidates.is_empty());
+    assert!(report.reason.contains("bound head"));
+}
+
+struct PausingStorage {
+    inner: FilesystemStorage,
+    entered: mpsc::Sender<()>,
+    resume: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Storage for PausingStorage {
+    fn begin_object(&self, kind: ObjectKind) -> anyhow::Result<Box<dyn ObjectStage>> {
+        self.inner.begin_object(kind)
+    }
+
+    fn open_object(
+        &self,
+        kind: ObjectKind,
+        id: &str,
+    ) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+        self.inner.open_object(kind, id)
+    }
+
+    fn read_head(&self) -> anyhow::Result<Option<String>> {
+        self.inner.read_head()
+    }
+
+    fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> anyhow::Result<()> {
+        self.inner.compare_and_swap_head(expected, next)?;
+        self.entered.send(()).unwrap();
+        self.resume.lock().unwrap().recv().unwrap();
+        Ok(())
+    }
+}
+
+struct SignalingStorage {
+    inner: FilesystemStorage,
+    read_head: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl Storage for SignalingStorage {
+    fn begin_object(&self, kind: ObjectKind) -> anyhow::Result<Box<dyn ObjectStage>> {
+        self.inner.begin_object(kind)
+    }
+
+    fn open_object(
+        &self,
+        kind: ObjectKind,
+        id: &str,
+    ) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+        self.inner.open_object(kind, id)
+    }
+
+    fn read_head(&self) -> anyhow::Result<Option<String>> {
+        if let Some(signal) = self.read_head.lock().unwrap().take() {
+            let _ = signal.send(());
+        }
+        self.inner.read_head()
+    }
+
+    fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> anyhow::Result<()> {
+        self.inner.compare_and_swap_head(expected, next)
+    }
+}
+
+#[test]
+fn concurrent_push_cannot_regress_binding() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let checkout_path = temporary.path().join("checkout");
+    let storage_path = temporary.path().join("storage");
+    let state_a = temporary.path().join("state-a/git-e2ee");
+    let state_b = temporary.path().join("state-b/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&checkout_path);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage_path),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let checkout = GitRepository::open(&checkout_path).unwrap();
+    let first_machine =
+        EncryptedRepository::new(FilesystemStorage::new(&storage_path), key.clone(), &state_a);
+    first_machine.fetch_into(&checkout, "origin").unwrap();
+    copy_tree(
+        &state_a.join(&key.repository_root),
+        &state_b.join(&key.repository_root),
+    );
+
+    let two = commit(&checkout_path, "generation two\n", "second");
+    git(&checkout_path, &["branch", "branch-a", &two]);
+    let three = commit(&checkout_path, "generation three\n", "third");
+    git(&checkout_path, &["branch", "branch-b", &three]);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let repo_a = EncryptedRepository::new(
+        PausingStorage {
+            inner: FilesystemStorage::new(&storage_path),
+            entered: entered_tx,
+            resume: Mutex::new(resume_rx),
+        },
+        key.clone(),
+        &state_a,
+    );
+    let (read_tx, read_rx) = mpsc::channel();
+    let repo_b = EncryptedRepository::new(
+        SignalingStorage {
+            inner: FilesystemStorage::new(&storage_path),
+            read_head: Mutex::new(Some(read_tx)),
+        },
+        key.clone(),
+        &state_b,
+    );
+    let checkout_a = checkout.clone();
+    let (a_done_tx, a_done_rx) = mpsc::channel();
+    let a = thread::spawn(move || {
+        let result = repo_a
+            .push(
+                &checkout_a,
+                &[RefPush {
+                    destination: "refs/heads/alpha",
+                    change: RefChange::Update {
+                        source: "refs/heads/branch-a",
+                        force: false,
+                    },
+                }],
+                PushMode::Publish,
+            )
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|outcome| outcome.publication.map_err(|error| format!("{error:#}")));
+        let _ = a_done_tx.send(result);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("first publication did not reach compare-and-swap");
+
+    let checkout_b = checkout.clone();
+    let (b_started_tx, b_started_rx) = mpsc::channel();
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    let b = thread::spawn(move || {
+        let _ = b_started_tx.send(());
+        let result = repo_b
+            .push(
+                &checkout_b,
+                &[RefPush {
+                    destination: "refs/heads/beta",
+                    change: RefChange::Update {
+                        source: "refs/heads/branch-b",
+                        force: false,
+                    },
+                }],
+                PushMode::Publish,
+            )
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|outcome| outcome.publication.map_err(|error| format!("{error:#}")));
+        let _ = b_done_tx.send(result);
+    });
+    b_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second push did not start");
+    let second_read_before_first_write = read_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    let second_finished_before_first_write = if second_read_before_first_write {
+        b_done_rx.recv_timeout(Duration::from_secs(10)).ok()
+    } else {
+        None
+    };
+    resume_tx.send(()).unwrap();
+
+    let first_result = a_done_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("first push did not finish");
+    let second_result = second_finished_before_first_write.unwrap_or_else(|| {
+        b_done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("second push did not finish")
+    });
+    a.join().unwrap();
+    b.join().unwrap();
+    let first_head = first_result.expect("first push failed");
+    let second_error = second_result.expect_err("second push should see its stale floor");
+    assert!(
+        !second_read_before_first_write,
+        "second push read its checkout binding while the first publication was incomplete"
+    );
+    assert!(
+        second_error.contains("older than the bound head"),
+        "{second_error}"
+    );
+
+    let progress =
+        read_json(&state_dir(&checkout_path, &key.repository_root).join("progress.json"));
+    let final_head = fs::read_to_string(storage_path.join("HEAD")).unwrap();
+    assert_eq!(progress["binding"]["head_id"], final_head.trim());
+    assert_eq!(progress["binding"]["head_id"], first_head);
 }

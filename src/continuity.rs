@@ -70,6 +70,10 @@ impl ContinuityFloor {
             anchor_policy: Some(policy),
         }
     }
+
+    pub fn needs_genesis_revalidation(&self) -> bool {
+        self.format_version != FLOOR_FORMAT
+    }
 }
 
 /// Exclusive hold on one root's floor. Every operation that reads or

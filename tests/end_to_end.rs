@@ -940,7 +940,9 @@ fn authenticated_revocation_is_pinned_even_when_an_earlier_pack_is_missing() {
         .unwrap();
         assert_eq!(floor["head_id"], revocation);
     }
-    assert!(!state_dir(&destination).join("progress.json").exists());
+    let progress = progress(&destination);
+    assert_eq!(progress["binding"]["head_id"], revocation);
+    assert!(progress["imported_generation"].is_null());
 
     fs::write(remote.join("HEAD"), format!("{pre_revocation}\n")).unwrap();
     assert!(verifier.current_manifest().is_err());
@@ -1828,7 +1830,9 @@ fn late_stream_authentication_failure_pins_the_head_but_not_refs_or_progress() {
     )
     .unwrap();
     assert_eq!(floor["head_id"], head);
-    assert!(!state_dir(&destination).join("progress.json").exists());
+    let progress = progress(&destination);
+    assert_eq!(progress["binding"]["head_id"], head);
+    assert!(progress["imported_generation"].is_null());
     let output = Command::new("git")
         .arg("-C")
         .arg(&destination)
@@ -1960,10 +1964,12 @@ fn rejects_same_generation_manifest_fork_after_fetch_pins_history() {
 fn recovery_pins_an_authenticated_revocation_even_when_a_pack_is_missing() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
-    let destination = temporary.path().join("destination");
+    let valid_destination = temporary.path().join("valid-destination");
+    let missing_destination = temporary.path().join("missing-destination");
     let remote = temporary.path().join("remote");
     initialize_git(&source);
-    initialize_git(&destination);
+    initialize_git(&valid_destination);
+    initialize_git(&missing_destination);
 
     let owner = KeyFile::generate();
     let reader = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
@@ -2006,7 +2012,7 @@ fn recovery_pins_an_authenticated_revocation_even_when_a_pack_is_missing() {
     writer.revoke_device(&reader.device_id().unwrap()).unwrap();
     let (revocation, manifest) = writer.current_manifest().unwrap();
     let report = valid_observer
-        .recover(&GitRepository::open(&destination).unwrap())
+        .recover(&GitRepository::open(&valid_destination).unwrap())
         .unwrap();
     assert_eq!(report.classification, RecoveryClass::Valid);
     assert_eq!(report.floor_id.as_deref(), Some(revocation.as_str()));
@@ -2014,7 +2020,7 @@ fn recovery_pins_an_authenticated_revocation_even_when_a_pack_is_missing() {
 
     fs::remove_file(remote.join("packs").join(&pack_id[..2]).join(pack_id)).unwrap();
     let report = missing_observer
-        .recover(&GitRepository::open(&destination).unwrap())
+        .recover(&GitRepository::open(&missing_destination).unwrap())
         .unwrap();
     assert_eq!(report.classification, RecoveryClass::Unavailable);
     assert_eq!(report.floor_id.as_deref(), Some(revocation.as_str()));

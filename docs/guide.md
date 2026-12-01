@@ -79,9 +79,13 @@ An existing checkout whose progress remains but floor is missing or has a
 different identity stops instead of establishing a new floor. Restore the
 correct `XDG_STATE_HOME` or a floor backup before continuing.
 
-Each clone also records its own import progress under
-`.git/git-remote-e2ee/<repository-root>/`. That is a cache of work already
-done; deleting it only causes a full re-import.
+Each clone records its import progress and its binding to the last authenticated
+head under `.git/git-remote-e2ee/<repository-root>/`. Deleting
+`progress.json` causes a full re-import and removes evidence used to detect a
+missing or replaced machine floor. A format-2 progress file has no binding and
+is refused with a format-3 floor; delete this checkout's
+`.git/git-remote-e2ee/<repository-root>/progress.json` only when intentionally
+re-adopting it as a new checkout of this machine.
 
 ## Git host as storage (carrier-Git backend)
 
