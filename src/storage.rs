@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::bounded::{self, Bounded, Opened};
 use crate::catfile::{BatchHeader, CatFile, GitObjectType};
-use crate::error::{BudgetExhausted, ObjectUnavailable, Unsupported};
+use crate::error::{BudgetExhausted, ObjectUnavailable, Unsupported, publication_failpoint};
 use crate::gitcmd::{self, GitRepository};
 use crate::refname;
 use crate::trace;
@@ -27,6 +27,73 @@ pub struct CasConflict {
     pub expected: Option<String>,
     pub actual: Option<String>,
 }
+
+#[derive(Debug, Default)]
+pub struct HeadPublication {
+    pub carrier_cache_update_error: Option<anyhow::Error>,
+}
+
+#[derive(Debug)]
+pub enum HeadPublicationFailure {
+    Rejected(anyhow::Error),
+    Unknown(anyhow::Error),
+}
+
+impl HeadPublicationFailure {
+    pub fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Rejected(error) | Self::Unknown(error) => error,
+        }
+    }
+
+    fn add_restore_failure(self, restore: anyhow::Error) -> Self {
+        match self {
+            Self::Rejected(error) => Self::Rejected(error.context(format!(
+                "restoring the carrier checkout after a failed publication also failed: {restore:#}"
+            ))),
+            Self::Unknown(error) => Self::Unknown(error.context(format!(
+                "restoring the carrier checkout after an unconfirmed publication also failed: {restore:#}"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for HeadPublicationFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(error) => write!(formatter, "publication rejected: {error:#}"),
+            Self::Unknown(error) => write!(formatter, "publication outcome unknown: {error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for HeadPublicationFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected(error) | Self::Unknown(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for HeadPublicationFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Rejected(error)
+    }
+}
+
+impl From<CasConflict> for HeadPublicationFailure {
+    fn from(error: CasConflict) -> Self {
+        Self::Rejected(anyhow::Error::new(error))
+    }
+}
+
+impl From<std::io::Error> for HeadPublicationFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Rejected(error.into())
+    }
+}
+
+pub type HeadPublicationResult = std::result::Result<HeadPublication, HeadPublicationFailure>;
 
 /// Storage holds content this tool did not write where a genesis head would
 /// go. Returned before anything is written.
@@ -130,6 +197,18 @@ pub trait Storage {
     }
 
     fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> Result<()>;
+
+    fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        self.compare_and_swap_head(expected, next)
+            .map(|()| HeadPublication::default())
+            .map_err(|error| {
+                if error.downcast_ref::<CasConflict>().is_some() {
+                    HeadPublicationFailure::Rejected(error)
+                } else {
+                    HeadPublicationFailure::Unknown(error)
+                }
+            })
+    }
 
     fn observe_head(&self) -> Result<HeadObservation> {
         let head_id = self.read_head()?;
@@ -495,28 +574,45 @@ impl Storage for FilesystemStorage {
     }
 
     fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> Result<()> {
-        validate_id(next)?;
-        let lock = self.lock_file()?;
-        lock.lock_exclusive()?;
-        let actual = self.read_head()?;
+        self.publish_head(expected, next)
+            .map(|_| ())
+            .map_err(HeadPublicationFailure::into_error)
+    }
+
+    fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        validate_id(next).map_err(HeadPublicationFailure::Rejected)?;
+        let lock = self.lock_file().map_err(HeadPublicationFailure::Rejected)?;
+        lock.lock_exclusive()
+            .map_err(|error| HeadPublicationFailure::Rejected(error.into()))?;
+        let actual = self.read_head().map_err(HeadPublicationFailure::Rejected)?;
         if actual.as_deref() != expected {
-            fs2::FileExt::unlock(&lock)?;
-            return Err(CasConflict {
-                expected: expected.map(ToOwned::to_owned),
-                actual,
-            }
-            .into());
+            let _ = fs2::FileExt::unlock(&lock);
+            return Err(HeadPublicationFailure::Rejected(
+                CasConflict {
+                    expected: expected.map(ToOwned::to_owned),
+                    actual,
+                }
+                .into(),
+            ));
         }
         if actual.is_none()
             && let Err(error) = self.write_genesis_files()
         {
-            fs2::FileExt::unlock(&lock)?;
-            return Err(error);
+            let _ = fs2::FileExt::unlock(&lock);
+            return Err(HeadPublicationFailure::Rejected(error));
         }
 
-        crate::persist::replace_file_durably(&self.root, "HEAD", format!("{next}\n").as_bytes())?;
-        fs2::FileExt::unlock(&lock)?;
-        Ok(())
+        crate::persist::replace_file_durably(&self.root, "HEAD", format!("{next}\n").as_bytes())
+            .map_err(|error| {
+                if matches!(&error, crate::persist::ReplaceError::Unacknowledged { .. }) {
+                    HeadPublicationFailure::Unknown(error.into())
+                } else {
+                    HeadPublicationFailure::Rejected(error.into())
+                }
+            })?;
+        fs2::FileExt::unlock(&lock)
+            .map_err(|error| HeadPublicationFailure::Unknown(error.into()))?;
+        Ok(HeadPublication::default())
     }
 
     fn observe_head(&self) -> Result<HeadObservation> {
@@ -1397,14 +1493,12 @@ impl GitStorage {
         expected: Option<String>,
         base_commit: &Option<String>,
         cache: &mut CarrierCache,
-    ) -> Result<String> {
+    ) -> std::result::Result<(String, HeadPublication), HeadPublicationFailure> {
         let result = self.commit_and_push_head(next, expected, base_commit, cache);
         if let Err(error) = result {
             return Err(match self.restore_checkout(base_commit) {
                 Ok(()) => error,
-                Err(restore) => error.context(format!(
-                    "restoring the carrier checkout after a failed publication also failed: {restore:#}"
-                )),
+                Err(restore) => error.add_restore_failure(restore),
             });
         }
         result
@@ -1416,7 +1510,7 @@ impl GitStorage {
         expected: Option<String>,
         base_commit: &Option<String>,
         cache: &mut CarrierCache,
-    ) -> Result<String> {
+    ) -> std::result::Result<(String, HeadPublication), HeadPublicationFailure> {
         self.write_checkout_head(next, base_commit.is_none())?;
         let add_timer = trace::Span::new("carrier_git_add");
         stage_carrier_checkout(self.root(), &cache.path.join("objects"))?;
@@ -1451,26 +1545,68 @@ impl GitStorage {
             .arg(format!("HEAD:refs/heads/{}", self.branch))
             .output()?;
         drop(push_timer);
+        if push.status.success()
+            && expected.is_some()
+            && let Err(error) = publication_failpoint("carrier-confirmation")
+        {
+            return Err(HeadPublicationFailure::Unknown(error));
+        }
+        let mut cache_tip = new_commit.clone();
         if !push.status.success() {
             let push_error = anyhow::anyhow!("git push carrier branch failed ({})", push.status);
-            // Only an observed move of the remote tip is a lost race; a push
-            // refused for any other reason leaves the tip at `base_commit`.
-            let Ok(latest) = cache.refresh(&self.remote, &self.branch, self.trusted_local) else {
-                return Err(push_error);
-            };
+            let latest = cache
+                .refresh(&self.remote, &self.branch, self.trusted_local)
+                .map_err(|error| {
+                    HeadPublicationFailure::Unknown(error.context(format!(
+                        "confirming a failed carrier push also failed ({})",
+                        push.status
+                    )))
+                })?;
             if latest.as_deref() != Some(new_commit.as_str()) {
                 if latest == *base_commit {
-                    return Err(push_error);
+                    return Err(HeadPublicationFailure::Rejected(push_error));
                 }
-                return Err(CasConflict {
-                    expected,
-                    actual: self.conflicting_head(latest.as_deref()),
+                let Some(latest_commit) = latest.as_deref() else {
+                    return Err(HeadPublicationFailure::Rejected(
+                        CasConflict {
+                            expected,
+                            actual: None,
+                        }
+                        .into(),
+                    ));
+                };
+                let contains_published_commit =
+                    carrier_commit_is_ancestor(&cache.path, &new_commit, latest_commit).map_err(
+                        |error| {
+                            HeadPublicationFailure::Unknown(error.context(
+                        "confirming whether the failed carrier push became an ancestor failed",
+                    ))
+                        },
+                    )?;
+                if !contains_published_commit {
+                    return Err(HeadPublicationFailure::Rejected(
+                        CasConflict {
+                            expected,
+                            actual: self.conflicting_head(Some(latest_commit)),
+                        }
+                        .into(),
+                    ));
                 }
-                .into());
+                cache_tip = latest_commit.to_owned();
             }
         }
-        cache.update_published_tip(&new_commit)?;
-        Ok(new_commit)
+        let cache_update_error = if expected.is_some() {
+            publication_failpoint("carrier-cache-update").err()
+        } else {
+            None
+        }
+        .or_else(|| cache.update_published_tip(&cache_tip).err());
+        Ok((
+            new_commit,
+            HeadPublication {
+                carrier_cache_update_error: cache_update_error,
+            },
+        ))
     }
 
     /// Points the local branch and index back at `base_commit` and removes
@@ -1594,6 +1730,12 @@ impl Storage for GitStorage {
     }
 
     fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> Result<()> {
+        self.publish_head(expected, next)
+            .map(|_| ())
+            .map_err(HeadPublicationFailure::into_error)
+    }
+
+    fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
         validate_id(next)?;
         let mut state = self
             .state
@@ -1621,14 +1763,14 @@ impl Storage for GitStorage {
         if actual.is_none() {
             self.refuse_foreign_branch(&state.base_commit)?;
         }
-        let new_commit = self.publish_checkout_head(
+        let (new_commit, publication) = self.publish_checkout_head(
             next,
             expected.map(ToOwned::to_owned),
             &state.base_commit,
             &mut cache,
         )?;
         state.base_commit = Some(new_commit);
-        Ok(())
+        Ok(publication)
     }
 
     fn observe_head(&self) -> Result<HeadObservation> {
@@ -2294,6 +2436,21 @@ fn cache_git_output(cache: &Path, args: &[&str]) -> Result<std::process::Output>
         .git()
         .args(args)
         .output()?)
+}
+
+fn carrier_commit_is_ancestor(cache: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let output = cache_git_output(
+        cache,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            ensure_git_success(&output, "git merge-base --is-ancestor carrier commits")?;
+            unreachable!("a failed merge-base is an error")
+        }
+    }
 }
 
 fn cache_transport_output(

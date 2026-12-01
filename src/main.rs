@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use git_remote_e2ee::continuity::default_state_dir;
 use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
+use git_remote_e2ee::error::{PublicationUnknown, PublishedContinuityFloorNotSaved};
 use git_remote_e2ee::git::ensure_sha1_inner_repository;
 use git_remote_e2ee::gitcmd::GitRepository;
 use git_remote_e2ee::policy::{DeviceRoles, validate_device_label};
@@ -264,7 +265,16 @@ macro_rules! with_repository {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("Error: {}", safe_diagnostic(&format!("{error:?}")));
+        let message = error
+            .downcast_ref::<PublishedContinuityFloorNotSaved>()
+            .map(ToString::to_string)
+            .or_else(|| {
+                error
+                    .downcast_ref::<PublicationUnknown>()
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| safe_diagnostic(&format!("{error:?}")));
+        eprintln!("Error: {message}");
         std::process::exit(1);
     }
 }

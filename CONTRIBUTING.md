@@ -52,6 +52,12 @@ tests: local-path pushes still run Git's real `receive-pack`, ref locking, and
 fast-forward checks. Hosted smoke tests remain useful for authentication,
 request limits, and provider-specific policy.
 
+Publication recovery tests use the hidden `GIT_REMOTE_E2EE_TEST_FAIL_PUBLICATION`
+environment variable in child processes. Its supported values are
+`carrier-cache-update`, `carrier-confirmation`, `continuity-floor`, and
+`checkout-progress`. It injects a local failure after or during publication;
+leave it unset in normal use.
+
 ## Benchmarks
 
 The opt-in harness in `scripts/` measures encryption, reconstruction,

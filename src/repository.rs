@@ -14,7 +14,8 @@ use crate::crypto::{
 };
 use crate::error::{
     BudgetExhausted, CheckoutFloorMismatch, ForeignRepository, InvalidState,
-    MissingContinuityFloor, MissingStorageHead, NotActiveReader, ObjectUnavailable, Unsupported,
+    MissingContinuityFloor, MissingStorageHead, NotActiveReader, ObjectUnavailable,
+    PublicationUnknown, PublishedContinuityFloorNotSaved, Unsupported, publication_failpoint,
 };
 use crate::git;
 use crate::gitcmd::GitRepository;
@@ -24,7 +25,7 @@ use crate::manifest::{
     verify_manifest, wrap_predecessor_key,
 };
 use crate::policy::{DeviceRecord, DeviceRoles, PolicyState};
-use crate::storage::{ObjectKind, Storage, StorageOccupied, StoredHead};
+use crate::storage::{HeadPublicationFailure, ObjectKind, Storage, StoredHead};
 use crate::trace;
 use crate::url::safe_diagnostic;
 
@@ -62,7 +63,7 @@ impl PushRejection {
 #[derive(Debug, thiserror::Error)]
 pub enum InitializeError {
     /// The genesis compare-and-swap was not attempted, or storage refused it
-    /// as [`StorageOccupied`] before writing. Storage has no head from this
+    /// as [`crate::storage::StorageOccupied`] before writing. Storage has no head from this
     /// call.
     #[error(transparent)]
     BeforePublication(anyhow::Error),
@@ -232,6 +233,15 @@ struct PushPublication<'a> {
     current: &'a OpenedState,
     next_refs: BTreeMap<String, String>,
     pack_refs: BTreeMap<String, String>,
+}
+
+struct CommittedManifest {
+    id: String,
+    carrier_cache_update_error: Option<anyhow::Error>,
+}
+
+fn warn_published_step(manifest_id: &str, failed_step: &str) {
+    eprintln!("e2ee: warning: published manifest {manifest_id}; {failed_step}");
 }
 
 #[derive(Clone)]
@@ -592,15 +602,24 @@ impl<S: Storage> EncryptedRepository<S> {
         let (genesis, id) = self
             .prepare_genesis(&floor, owner_label)
             .map_err(InitializeError::BeforePublication)?;
-        self.storage
-            .compare_and_swap_head(None, &id)
-            .map_err(|error| {
-                if error.downcast_ref::<StorageOccupied>().is_some() {
-                    InitializeError::BeforePublication(error)
-                } else {
-                    InitializeError::PublicationUncertain(error)
+        let publication = match self.storage.publish_head(None, &id) {
+            Ok(publication) => publication,
+            Err(HeadPublicationFailure::Rejected(error)) => {
+                if error
+                    .downcast_ref::<crate::storage::StorageOccupied>()
+                    .is_some()
+                {
+                    return Err(InitializeError::BeforePublication(error));
                 }
-            })?;
+                return Err(InitializeError::PublicationUncertain(error));
+            }
+            Err(HeadPublicationFailure::Unknown(error)) => {
+                return Err(InitializeError::PublicationUncertain(error));
+            }
+        };
+        if publication.carrier_cache_update_error.is_some() {
+            warn_published_step(&id, "carrier cache update failed");
+        }
         floor
             .advance(ContinuityFloor::at(
                 &id,
@@ -780,7 +799,7 @@ impl<S: Storage> EncryptedRepository<S> {
         let next = transition_manifest(current, &next_policy, policy_bytes, &next_key)?;
         next_policy.validate_successor(&current.policy)?;
         let floor_policy = next_policy.to_bytes()?;
-        let manifest_id = self.commit_manifest(
+        let committed = self.commit_manifest(
             Some(current),
             &next_policy,
             Some(&current.policy),
@@ -788,35 +807,39 @@ impl<S: Storage> EncryptedRepository<S> {
             ManifestAuthorization::PolicyTransition,
             next.clone(),
         )?;
-        floor
-            .advance(ContinuityFloor::at(&manifest_id, &next, floor_policy))
-            .with_context(|| {
-                format!(
-                    "published manifest {manifest_id}, but the continuity floor could not be advanced"
-                )
-            })?;
+        let manifest_id = committed.id;
+        if committed.carrier_cache_update_error.is_some() {
+            warn_published_step(&manifest_id, "carrier cache update failed");
+        }
+        let floor_update = publication_failpoint("continuity-floor")
+            .and_then(|()| floor.advance(ContinuityFloor::at(&manifest_id, &next, floor_policy)));
+        if let Err(error) = floor_update {
+            return Err(PublishedContinuityFloorNotSaved {
+                manifest_id,
+                source: error,
+            }
+            .into());
+        }
         if let (Some(checkout), Some(progress)) = (&checkout, &mut progress) {
-            let floor_id = progress
+            let Some(floor_id) = progress
                 .binding
                 .as_ref()
                 .map(|binding| binding.floor_id.clone())
-                .context("checkout binding is unavailable")
-                .with_context(|| {
-                    format!(
-                        "published manifest {manifest_id}, but the checkout floor identity was unavailable"
-                    )
-                })?;
+            else {
+                warn_published_step(&manifest_id, "checkout floor identity unavailable");
+                return Ok((manifest_id, next_policy.id));
+            };
             progress.binding = Some(CheckoutBinding {
                 floor_id,
                 head_id: manifest_id.clone(),
                 generation: next.generation,
                 policy_generation: next.policy_generation,
             });
-            checkout.write(progress.clone()).with_context(|| {
-                format!(
-                    "published manifest {manifest_id}, but checkout progress could not be saved"
-                )
-            })?;
+            let progress_write = publication_failpoint("checkout-progress")
+                .and_then(|()| checkout.write(progress.clone()));
+            if progress_write.is_err() {
+                warn_published_step(&manifest_id, "checkout progress write failed");
+            }
         }
         Ok((manifest_id, next_policy.id))
     }
@@ -1026,7 +1049,7 @@ impl<S: Storage> EncryptedRepository<S> {
             introduced_policy: None,
         };
         let floor_policy = current.policy.to_bytes()?;
-        let next_id = self.commit_manifest(
+        let committed = self.commit_manifest(
             Some(current),
             &current.policy,
             None,
@@ -1034,23 +1057,24 @@ impl<S: Storage> EncryptedRepository<S> {
             ManifestAuthorization::Writer,
             next.clone(),
         )?;
-        floor
-            .advance(ContinuityFloor::at(&next_id, &next, floor_policy))
-            .with_context(|| {
-                format!(
-                    "published manifest {next_id}, but the continuity floor could not be advanced"
-                )
-            })?;
-        let floor_id = progress
+        let next_id = committed.id;
+        if committed.carrier_cache_update_error.is_some() {
+            warn_published_step(&next_id, "carrier cache update failed");
+        }
+        let floor_update = publication_failpoint("continuity-floor")
+            .and_then(|()| floor.advance(ContinuityFloor::at(&next_id, &next, floor_policy)));
+        if floor_update.is_err() {
+            warn_published_step(&next_id, "continuity floor not saved");
+            return Ok(next_id);
+        }
+        let Some(floor_id) = progress
             .binding
             .as_ref()
             .map(|binding| binding.floor_id.clone())
-            .context("checkout binding is unavailable")
-            .with_context(|| {
-                format!(
-                    "published manifest {next_id}, but the checkout floor identity was unavailable"
-                )
-            })?;
+        else {
+            warn_published_step(&next_id, "checkout floor identity unavailable");
+            return Ok(next_id);
+        };
         progress.binding = Some(CheckoutBinding {
             floor_id,
             head_id: next_id.clone(),
@@ -1062,9 +1086,11 @@ impl<S: Storage> EncryptedRepository<S> {
             // the verified frontier after publishing a new ref.
             progress.verified_refs = next.refs;
         }
-        checkout.write(progress.clone()).with_context(|| {
-            format!("published manifest {next_id}, but checkout progress could not be saved")
-        })?;
+        let progress_write = publication_failpoint("checkout-progress")
+            .and_then(|()| checkout.write(progress.clone()));
+        if progress_write.is_err() {
+            warn_published_step(&next_id, "checkout progress write failed");
+        }
         Ok(next_id)
     }
 
@@ -2127,7 +2153,7 @@ impl<S: Storage> EncryptedRepository<S> {
         generation_key: &[u8; 32],
         authorization: ManifestAuthorization,
         manifest: Manifest,
-    ) -> Result<String> {
+    ) -> Result<CommittedManifest> {
         let id = self.seal_and_store_manifest(
             previous,
             policy,
@@ -2137,9 +2163,21 @@ impl<S: Storage> EncryptedRepository<S> {
             manifest,
         )?;
         let _cas_timer = trace::Span::new("manifest_compare_and_swap_publish");
-        self.storage
-            .compare_and_swap_head(previous.map(|state| state.id.as_str()), &id)?;
-        Ok(id)
+        match self
+            .storage
+            .publish_head(previous.map(|state| state.id.as_str()), &id)
+        {
+            Ok(publication) => Ok(CommittedManifest {
+                id,
+                carrier_cache_update_error: publication.carrier_cache_update_error,
+            }),
+            Err(HeadPublicationFailure::Rejected(error)) => Err(error),
+            Err(HeadPublicationFailure::Unknown(source)) => Err(PublicationUnknown {
+                manifest_id: id,
+                source,
+            }
+            .into()),
+        }
     }
 
     /// Seals `manifest`, stores it as an object, and checks that it opens.

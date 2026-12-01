@@ -68,3 +68,28 @@ pub struct MissingContinuityFloor {
 #[derive(Debug, Error)]
 #[error("continuity floor does not match this checkout: {0}")]
 pub struct CheckoutFloorMismatch(pub String);
+
+#[derive(Debug, Error)]
+#[error("publication outcome unknown; fetch to see whether {manifest_id} was published")]
+pub struct PublicationUnknown {
+    pub manifest_id: String,
+    #[source]
+    pub source: anyhow::Error,
+}
+
+#[derive(Debug, Error)]
+#[error(
+    "published {manifest_id}, continuity floor not saved; run git fetch (or git-e2ee verify) to pin it before further pushes"
+)]
+pub struct PublishedContinuityFloorNotSaved {
+    pub manifest_id: String,
+    #[source]
+    pub source: anyhow::Error,
+}
+
+pub(crate) fn publication_failpoint(stage: &str) -> anyhow::Result<()> {
+    if std::env::var("GIT_REMOTE_E2EE_TEST_FAIL_PUBLICATION").is_ok_and(|value| value == stage) {
+        anyhow::bail!("injected publication failure at {stage}")
+    }
+    Ok(())
+}
