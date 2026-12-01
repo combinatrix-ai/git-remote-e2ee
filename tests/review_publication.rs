@@ -863,6 +863,11 @@ fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
         result.stderr
     );
     assert!(
+        result.stderr.contains("before any further pushes"),
+        "{}",
+        result.stderr
+    );
+    assert!(
         !result.stderr.contains("run git fetch"),
         "{}",
         result.stderr
@@ -937,6 +942,7 @@ fn revoke_with_unknown_publication_prints_placeholder_recovery() {
     assert!(
         result.stderr.contains("publication outcome unknown")
             && result.stderr.contains("stop automatic sync")
+            && result.stderr.contains("before any further pushes")
             && result.stderr.contains(&format!(
                 "run: git-e2ee verify <target> --expect {}\nuse the same target you used for this command and the key of a device that is still an active reader",
                 result.after

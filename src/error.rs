@@ -120,10 +120,10 @@ impl RevocationRecoveryNeeded {
         );
         let message = match kind {
             RevocationRecoveryKind::PublicationUnknown => format!(
-                "revoke publication outcome unknown for manifest {manifest_id}; stop automatic sync.\n{recovery}"
+                "revoke publication outcome unknown for manifest {manifest_id}; stop automatic sync and run the verification below before any further pushes.\n{recovery}"
             ),
             RevocationRecoveryKind::ContinuityFloorNotSaved => format!(
-                "published {manifest_id}, continuity floor not saved; stop automatic sync.\n{recovery}"
+                "published {manifest_id}, continuity floor not saved; stop automatic sync and run the verification below before any further pushes.\n{recovery}"
             ),
         };
         Self {
@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(
             error.message,
             format!(
-                "revoke publication outcome unknown for manifest {manifest_id}; stop automatic sync.\nrun: git-e2ee verify <target> --expect {manifest_id}\nuse the same target you used for this command and the key of a device that is still an active reader"
+                "revoke publication outcome unknown for manifest {manifest_id}; stop automatic sync and run the verification below before any further pushes.\nrun: git-e2ee verify <target> --expect {manifest_id}\nuse the same target you used for this command and the key of a device that is still an active reader"
             )
         );
         assert!(!error.message.contains("https://"));
