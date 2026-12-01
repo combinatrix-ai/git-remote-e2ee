@@ -103,12 +103,14 @@ Normal operations stop after a fixed cumulative budget of manifest bytes and
 cryptographic operations. Signatures are checked after the chain to the anchor
 is collected, so lifting the budget lets storage make a client spend time and
 memory proportional to the chain it presents. Returning devices start from
-their floor's cached manifest and stay within the budget. A fresh device whose
-legitimate history exceeds it lifts the budget only through an explicit
-`bootstrap --force-full-check`. Pack imports and `verify` extend an authenticated
-chain backwards through content-addressed `previous` links and key
-commitments, which storage cannot lengthen, so they need no cumulative budget.
-Recovery discovery stays bounded and cannot examine a longer history.
+their floor's cached manifest, but a long segment since that anchor can still
+exceed the budget. In that case fetch fails without advancing the floor or
+remote refs. Run `bootstrap --force-full-check` to verify the full chain
+explicitly; this lifts cumulative limits while retaining signatures, the known
+floor pin, and per-manifest size limits. Pack imports and `verify` extend an
+authenticated chain backwards through content-addressed `previous` links and
+key commitments, which storage cannot lengthen, so they need no cumulative
+budget. Recovery discovery stays bounded and cannot examine a longer history.
 
 ### Repeated pack IDs
 
