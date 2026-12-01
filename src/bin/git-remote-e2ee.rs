@@ -77,6 +77,7 @@ fn run_protocol<S: Storage>(
     let stdout = io::stdout();
     let mut output = stdout.lock();
     let mut dry_run = false;
+    let mut force_with_lease = false;
 
     while let Some(line) = lines.next() {
         let line = line?;
@@ -125,6 +126,10 @@ fn run_protocol<S: Storage>(
                         dry_run = false;
                         writeln!(output, "ok")?;
                     }
+                    option if option.starts_with("cas ") => {
+                        force_with_lease = true;
+                        writeln!(output, "ok")?;
+                    }
                     option
                         if option.starts_with("verbosity ") || option.starts_with("progress ") =>
                     {
@@ -148,13 +153,23 @@ fn run_protocol<S: Storage>(
                     command,
                     &mut lines,
                     &mut output,
-                    dry_run,
+                    PushBatchOptions {
+                        dry_run,
+                        force_with_lease,
+                    },
                 )?;
+                force_with_lease = false;
             }
             other => bail!("unsupported remote-helper command: {other}"),
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PushBatchOptions {
+    dry_run: bool,
+    force_with_lease: bool,
 }
 
 fn process_push_batch<S: git_remote_e2ee::storage::Storage>(
@@ -164,7 +179,7 @@ fn process_push_batch<S: git_remote_e2ee::storage::Storage>(
     first: &str,
     lines: &mut impl Iterator<Item = io::Result<String>>,
     output: &mut impl Write,
-    dry_run: bool,
+    options: PushBatchOptions,
 ) -> Result<()> {
     let mut commands = vec![first.to_owned()];
     for line in lines {
@@ -183,12 +198,23 @@ fn process_push_batch<S: git_remote_e2ee::storage::Storage>(
         .map(String::as_str)
         .map(parse_push)
         .collect::<Result<Vec<_>>>()?;
-    let mode = if dry_run {
+    if pushes.iter().any(|push| {
+        !safe_protocol_ref(push.destination)
+            || matches!(push.change, RefChange::Update { source, .. } if !safe_protocol_ref(source))
+    }) {
+        bail!("push ref cannot be represented safely on one protocol line")
+    }
+    let mode = if options.dry_run {
         PushMode::DryRun
     } else {
         PushMode::Publish
     };
-    match repository.push(local_repository, &pushes, mode) {
+    let outcome = if options.force_with_lease {
+        Err(anyhow::anyhow!("force-with-lease is unsupported"))
+    } else {
+        repository.push(local_repository, &pushes, mode)
+    };
+    match outcome {
         Err(error) => {
             for push in &pushes {
                 report_push_error(output, remote_name, push.destination, &error)?;
@@ -208,6 +234,12 @@ fn process_push_batch<S: git_remote_e2ee::storage::Storage>(
     writeln!(output)?;
     output.flush()?;
     Ok(())
+}
+
+fn safe_protocol_ref(reference: &str) -> bool {
+    !reference
+        .bytes()
+        .any(|byte| byte == 0 || byte.is_ascii_whitespace())
 }
 
 fn parse_push(command: &str) -> Result<RefPush<'_>> {
@@ -238,14 +270,14 @@ fn report_push_error(
     destination: &str,
     error: &anyhow::Error,
 ) -> Result<()> {
-    let destination = safe_diagnostic(destination);
+    let safe_destination = safe_diagnostic(destination);
     if error.is::<ReadOnlyDevice>() {
         let message = safe_diagnostic(&format!(
             "this device is read-only for {}; ask an administrator for the write role",
             redact_carrier_address(remote_name)
         ));
         writeln!(output, "error {destination} {message}")?;
-        eprintln!("e2ee: {destination}: {message}");
+        eprintln!("e2ee: {safe_destination}: {message}");
     } else {
         writeln!(
             output,
@@ -253,7 +285,7 @@ fn report_push_error(
             safe_diagnostic_with_args(&push_status(error), &[remote_name])
         )?;
         eprintln!(
-            "e2ee: {destination}: {}",
+            "e2ee: {safe_destination}: {}",
             safe_diagnostic_with_args(&single_line(error), &[remote_name])
         );
     }
@@ -301,8 +333,10 @@ fn configured_key_path(local: &GitRepository, remote_name: &str) -> Result<PathB
     if let Some(path) = configured_path(local, "e2ee.key")? {
         let path = std::path::absolute(&path)
             .with_context(|| format!("resolve key path {}", path.display()))?;
-        set_local_config(local, &key, &path.to_string_lossy())
-            .context("persist clone-time key config")?;
+        if configured_local_value(local, &format!("remote.{remote_name}.url"))?.is_some() {
+            set_local_config(local, &key, &path.to_string_lossy())
+                .context("persist clone-time key config")?;
+        }
         return Ok(path);
     }
     bail!(
@@ -322,7 +356,7 @@ fn persist_absolute_url(
 ) -> Result<()> {
     let absolute = storage.to_config_string();
     let key = format!("remote.{remote_name}.url");
-    let Some(configured) = configured_value(local, &key)? else {
+    let Some(configured) = configured_local_value(local, &key)? else {
         return Ok(());
     };
     let as_given = format!("e2ee::{}", url.strip_prefix("e2ee::").unwrap_or(url));
@@ -345,15 +379,6 @@ fn set_local_config(local: &GitRepository, key: &str, value: &str) -> Result<()>
         )
     }
     Ok(())
-}
-
-fn configured_value(local: &GitRepository, key: &str) -> Result<Option<String>> {
-    let output = local.git().args(["config", "--get", key]).output()?;
-    if output.status.success() {
-        Ok(Some(String::from_utf8(output.stdout)?.trim().to_owned()))
-    } else {
-        Ok(None)
-    }
 }
 
 fn configured_local_value(local: &GitRepository, key: &str) -> Result<Option<String>> {
@@ -411,18 +436,22 @@ mod tests {
     }
 
     #[test]
-    fn rejected_push_status_escapes_controls_without_extra_protocol_lines() {
+    fn rejected_push_status_preserves_ref_bytes_and_escapes_reason_controls() {
         let mut output = Vec::new();
+        let destination = "refs/heads/hidden\u{200b}";
         report_push_error(
             &mut output,
             "origin",
-            "refs/heads/bad\n\u{1b}[31m",
+            destination,
             &anyhow::anyhow!("bad\u{1b}]52;c;payload\u{7}"),
         )
         .unwrap();
         let status = String::from_utf8(output).unwrap();
         assert_eq!(status.lines().count(), 1);
-        assert!(status.contains("bad\\n\\u{1b}[31m"), "{status}");
+        assert!(
+            status.starts_with(&format!("error {destination} ")),
+            "{status}"
+        );
         assert!(status.contains("bad\\u{1b}]52;c;payload\\u{7}"), "{status}");
         assert!(!status.contains(['\u{1b}', '\u{7}']));
     }
