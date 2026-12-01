@@ -773,6 +773,130 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
     assert!(!other_storage.join("HEAD").exists());
 }
 
+#[cfg(unix)]
+struct ReadonlyAfterCasStorage {
+    inner: FilesystemStorage,
+    checkout_directory: PathBuf,
+}
+
+#[cfg(unix)]
+impl Storage for ReadonlyAfterCasStorage {
+    fn begin_object(&self, kind: ObjectKind) -> anyhow::Result<Box<dyn ObjectStage>> {
+        self.inner.begin_object(kind)
+    }
+
+    fn open_object(
+        &self,
+        kind: ObjectKind,
+        id: &str,
+    ) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+        self.inner.open_object(kind, id)
+    }
+
+    fn read_head(&self) -> anyhow::Result<Option<String>> {
+        self.inner.read_head()
+    }
+
+    fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        self.inner.compare_and_swap_head(expected, next)?;
+        let mut permissions = fs::metadata(&self.checkout_directory)?.permissions();
+        permissions.set_mode(permissions.mode() & !0o222);
+        fs::set_permissions(&self.checkout_directory, permissions)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn published_operations_name_manifest_when_progress_write_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for operation in ["device-add", "push"] {
+        let temporary = tempfile::tempdir().unwrap();
+        let checkout_path = temporary.path().join("checkout");
+        let storage_path = temporary.path().join("storage");
+        let machine_state = temporary.path().join("machine-state/git-e2ee");
+        initialize_git(&checkout_path);
+        let key = KeyFile::generate();
+        let checkout = GitRepository::open(&checkout_path).unwrap();
+        let writer = EncryptedRepository::new(
+            FilesystemStorage::new(&storage_path),
+            key.clone(),
+            &machine_state,
+        );
+        writer.initialize("owner").unwrap();
+        commit(&checkout_path, "generation one\n", "first");
+        writer
+            .push_ref(
+                &checkout,
+                "refs/heads/main",
+                RefChange::Update {
+                    source: "refs/heads/main",
+                    force: false,
+                },
+            )
+            .unwrap();
+        if operation == "push" {
+            commit(&checkout_path, "generation two\n", "second");
+        }
+
+        let checkout_directory = state_dir(&checkout_path, &key.repository_root);
+        let repository = EncryptedRepository::new(
+            ReadonlyAfterCasStorage {
+                inner: FilesystemStorage::new(&storage_path),
+                checkout_directory: checkout_directory.clone(),
+            },
+            key.clone(),
+            &machine_state,
+        );
+        let error = if operation == "device-add" {
+            let added = KeyFile::generate_for_repository(key.repository_root.clone()).unwrap();
+            repository
+                .add_device_in_checkout(
+                    &checkout,
+                    added.public_device().unwrap(),
+                    "reader",
+                    git_remote_e2ee::policy::DeviceRoles::reader(),
+                )
+                .unwrap_err()
+        } else {
+            repository
+                .push_ref(
+                    &checkout,
+                    "refs/heads/main",
+                    RefChange::Update {
+                        source: "refs/heads/main",
+                        force: false,
+                    },
+                )
+                .unwrap_err()
+        };
+
+        let mut permissions = fs::metadata(&checkout_directory).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&checkout_directory, permissions).unwrap();
+
+        let published_manifest = FilesystemStorage::new(&storage_path)
+            .read_head()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read_json(
+                &machine_state
+                    .join(&key.repository_root)
+                    .join("continuity.json")
+            )["head_id"],
+            published_manifest
+        );
+        assert!(
+            format!("{error:#}").contains(&format!("published manifest {published_manifest}")),
+            "{operation}: {error:#}"
+        );
+    }
+}
+
 #[test]
 fn legacy_progress_refuses_format3_floor() {
     let temporary = tempfile::tempdir().unwrap();

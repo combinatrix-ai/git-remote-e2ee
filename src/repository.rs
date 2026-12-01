@@ -789,7 +789,11 @@ impl<S: Storage> EncryptedRepository<S> {
                 generation: next.generation,
                 policy_generation: next.policy_generation,
             });
-            checkout.write(progress.clone())?;
+            checkout.write(progress.clone()).with_context(|| {
+                format!(
+                    "published manifest {manifest_id}, but checkout progress could not be saved"
+                )
+            })?;
         }
         Ok((manifest_id, next_policy.id))
     }
@@ -1025,7 +1029,9 @@ impl<S: Storage> EncryptedRepository<S> {
             // the verified frontier after publishing a new ref.
             progress.verified_refs = next.refs;
         }
-        checkout.write(progress.clone())?;
+        checkout.write(progress.clone()).with_context(|| {
+            format!("published manifest {next_id}, but checkout progress could not be saved")
+        })?;
         Ok(next_id)
     }
 
