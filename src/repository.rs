@@ -468,9 +468,17 @@ impl<S: Storage> EncryptedRepository<S> {
             Ok(chain) => Ok(chain),
             Err(error) => {
                 if self.storage.refresh()? {
-                    read().map_err(|error| legacy_floor_budget_error(error, pinned))
+                    read().map_err(|error| {
+                        legacy_floor_budget_error(
+                            error,
+                            pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation),
+                        )
+                    })
                 } else {
-                    Err(legacy_floor_budget_error(error, pinned))
+                    Err(legacy_floor_budget_error(
+                        error,
+                        pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation),
+                    ))
                 }
             }
         }
@@ -492,7 +500,12 @@ impl<S: Storage> EncryptedRepository<S> {
                 } else {
                     self.current_chain_from_floor(pinned)
                 }
-                .map_err(|error| legacy_floor_budget_error(error, pinned))?;
+                .map_err(|error| {
+                    legacy_floor_budget_error(
+                        error,
+                        pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation),
+                    )
+                })?;
                 validate_pinned_head(&refreshed, pinned)?;
                 Ok(refreshed)
             }
@@ -1426,8 +1439,13 @@ impl<S: Storage> EncryptedRepository<S> {
             }
             Err(error) => {
                 if error.is::<BudgetExhausted>() {
-                    return Err(legacy_floor_budget_error(error, local_floor.as_ref()))
-                        .context("bounded recovery discovery failed");
+                    return Err(legacy_floor_budget_error(
+                        error,
+                        local_floor
+                            .as_ref()
+                            .is_some_and(ContinuityFloor::needs_genesis_revalidation),
+                    ))
+                    .context("bounded recovery discovery failed");
                 }
                 let (class, reason) = classify_recovery_error(&error);
                 report.classification = class;
@@ -2267,7 +2285,7 @@ fn validate_checkout_progress_floor(
         return Ok(());
     }
     let floor = floor.context("previously used checkout has no continuity floor")?;
-    if !floor.needs_genesis_revalidation() {
+    if !floor.needs_genesis_revalidation() && floor.upgraded_from_head_id.is_none() {
         return Err(CheckoutFloorMismatch(format!(
             "format-2 checkout progress has no binding for this format-3 floor; delete this checkout's {} to re-adopt it as a new checkout of this machine",
             checkout.progress_path().display()
@@ -2286,15 +2304,10 @@ fn validate_checkout_progress_floor(
     Ok(())
 }
 
-fn legacy_floor_budget_error(
-    error: anyhow::Error,
-    floor: Option<&ContinuityFloor>,
-) -> anyhow::Error {
-    if error.is::<BudgetExhausted>()
-        && floor.is_some_and(ContinuityFloor::needs_genesis_revalidation)
-    {
+fn legacy_floor_budget_error(error: anyhow::Error, legacy_floor: bool) -> anyhow::Error {
+    if error.is::<BudgetExhausted>() && legacy_floor {
         error.context(
-            "authenticating a legacy continuity floor from genesis exceeded the normal traversal budget; run git-e2ee bootstrap --force-full-check",
+            "authenticating a legacy continuity floor from genesis exceeded the normal traversal budget; run git-e2ee bootstrap <target> --force-full-check",
         )
     } else {
         error
@@ -2338,7 +2351,7 @@ mod tests {
     use super::{
         EncryptedRepository, ForeignRepository, InvalidState, MAX_RECOVERY_BYTES,
         MissingStorageHead, NotActiveReader, ObjectUnavailable, RecoveryBudget, RecoveryClass,
-        RecoveryReport, Unsupported, classify_recovery_error,
+        RecoveryReport, Unsupported, classify_recovery_error, legacy_floor_budget_error,
     };
     use crate::crypto::KeyFile;
     use crate::error::BudgetExhausted;
@@ -2559,5 +2572,14 @@ mod tests {
             let error = error.context("read manifest");
             assert_eq!(classify_recovery_error(&error).0, expected, "{error:#}");
         }
+    }
+
+    #[test]
+    fn legacy_upgrade_budget_message_names_targeted_bootstrap() {
+        let error = legacy_floor_budget_error(
+            BudgetExhausted("manifest chain budget exhausted".to_owned()).into(),
+            true,
+        );
+        assert!(format!("{error:#}").contains("git-e2ee bootstrap <target> --force-full-check"));
     }
 }

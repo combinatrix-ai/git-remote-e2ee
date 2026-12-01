@@ -547,6 +547,7 @@ fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
         .join(&key.repository_root)
         .join("continuity.json");
     let mut floor = read_json(&floor_path);
+    let legacy_head = floor["head_id"].clone();
     floor["format_version"] = 2.into();
     floor.as_object_mut().unwrap().remove("floor_id");
     fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
@@ -573,6 +574,8 @@ fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
     assert_eq!(floor["format_version"], 3);
     assert_eq!(floor["generation"], 2);
     assert_eq!(progress["format_version"], 3);
+    assert_eq!(floor["upgraded_from_head_id"], legacy_head);
+    assert_eq!(floor["upgraded_from_generation"], 1);
     assert_binding(&progress, &floor);
 }
 
@@ -847,6 +850,7 @@ fn legacy_progress_refuses_format3_floor() {
         .join(&key.repository_root)
         .join("continuity.json");
     let mut floor = read_json(&floor_path);
+    let legacy_head = floor["head_id"].clone();
     floor["format_version"] = 2.into();
     floor.as_object_mut().unwrap().remove("floor_id");
     fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
@@ -864,6 +868,85 @@ fn legacy_progress_refuses_format3_floor() {
     let floor = read_json(&floor_path);
     let progress = read_json(&progress_path);
     assert_eq!(floor["generation"], 2);
+    assert_eq!(floor["upgraded_from_head_id"], legacy_head);
+    assert_eq!(floor["upgraded_from_generation"], 1);
+    assert_binding(&progress, &floor);
+}
+
+#[test]
+fn interrupted_legacy_migration_resumes_from_upgrade_record() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let storage = temporary.path().join("storage");
+    let machine_state = temporary.path().join("machine-state/git-e2ee");
+    initialize_git(&source);
+    initialize_git(&destination);
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        &machine_state,
+    );
+    let checkout = GitRepository::open(&destination).unwrap();
+    reader.fetch_into(&checkout, "origin").unwrap();
+
+    let floor_path = machine_state
+        .join(&key.repository_root)
+        .join("continuity.json");
+    let progress_path = state_dir(&destination, &key.repository_root).join("progress.json");
+    let mut floor = read_json(&floor_path);
+    let legacy_head = floor["head_id"].clone();
+    let legacy_generation = floor["generation"].clone();
+    floor["format_version"] = 2.into();
+    floor.as_object_mut().unwrap().remove("floor_id");
+    floor
+        .as_object_mut()
+        .unwrap()
+        .remove("upgraded_from_head_id");
+    floor
+        .as_object_mut()
+        .unwrap()
+        .remove("upgraded_from_generation");
+    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
+
+    let mut progress = read_json(&progress_path);
+    progress["format_version"] = 2.into();
+    progress.as_object_mut().unwrap().remove("binding");
+    fs::write(
+        &progress_path,
+        serde_json::to_vec_pretty(&progress).unwrap(),
+    )
+    .unwrap();
+
+    floor["format_version"] = 3.into();
+    floor["floor_id"] = "ab".repeat(16).into();
+    floor["upgraded_from_head_id"] = legacy_head;
+    floor["upgraded_from_generation"] = legacy_generation;
+    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
+
+    reader.fetch_into(&checkout, "origin").unwrap();
+    let floor = read_json(&floor_path);
+    let progress = read_json(&progress_path);
+    assert_eq!(floor["upgraded_from_generation"], 1);
+    assert_eq!(progress["format_version"], 3);
     assert_binding(&progress, &floor);
 }
 
