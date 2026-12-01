@@ -579,43 +579,36 @@ fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
     assert_binding(&progress, &floor);
 }
 
-struct EnvironmentVariableGuard {
-    name: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvironmentVariableGuard {
-    fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let previous = std::env::var_os(name);
-        unsafe {
-            std::env::set_var(name, value);
-        }
-        Self { name, previous }
-    }
-}
-
-impl Drop for EnvironmentVariableGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some(value) = &self.previous {
-                std::env::set_var(self.name, value);
-            } else {
-                std::env::remove_var(self.name);
-            }
-        }
-    }
-}
-
 #[test]
 fn admin_cli_in_checkout_refuses_missing_floor() {
+    const CHILD_ENV: &str = "E2EE_TEST_ADMIN_CHECKOUT_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let cache_home = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "admin_cli_in_checkout_refuses_missing_floor",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("GIT_REMOTE_E2EE_CACHE_DIR", cache_home.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "worker failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
     let checkout = temporary.path().join("checkout");
     let storage = temporary.path().join("storage");
     let state_home = temporary.path().join("state-home");
     let key_path = temporary.path().join("owner.key.json");
-    let _cache_environment =
-        EnvironmentVariableGuard::set("GIT_REMOTE_E2EE_CACHE_DIR", state_home.join("cache"));
     initialize_git(&source);
     initialize_git(&checkout);
     fs::create_dir_all(&storage).unwrap();
@@ -771,6 +764,91 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
     assert!(!init_output.status.success());
     assert!(String::from_utf8_lossy(&init_output.stderr).contains("checkout already has progress"));
     assert!(!other_storage.join("HEAD").exists());
+}
+
+#[test]
+fn named_remote_with_explicit_key_binds_checkout_without_remote_key_config() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let checkout = temporary.path().join("checkout");
+    let storage = temporary.path().join("storage");
+    let first_snapshot = temporary.path().join("first-snapshot");
+    let state_home = temporary.path().join("state-home");
+    let key_path = temporary.path().join("owner.key.json");
+    initialize_git(&source);
+    initialize_git(&checkout);
+
+    let key = KeyFile::generate();
+    key.write_new(&key_path).unwrap();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    let genesis_id = writer.initialize("owner").unwrap();
+    copy_tree(&storage, &first_snapshot);
+    commit(&source, "generation one\n", "first");
+    writer
+        .push_ref(
+            &GitRepository::open(&source).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+
+    git(
+        &checkout,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("e2ee::dir:{}", storage.display()),
+        ],
+    );
+    let verify = git_e2ee(
+        &checkout,
+        &state_home,
+        &["verify", "origin", "--key", key_path.to_str().unwrap()],
+    );
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let floor = read_json(
+        &state_home
+            .join("git-e2ee")
+            .join(&key.repository_root)
+            .join("continuity.json"),
+    );
+    let progress = read_json(&state_dir(&checkout, &key.repository_root).join("progress.json"));
+    assert_binding(&progress, &floor);
+
+    fs::remove_dir_all(&storage).unwrap();
+    copy_tree(&first_snapshot, &storage);
+    fs::remove_dir_all(state_home.join("git-e2ee")).unwrap();
+    let verify_after_floor_loss = git_e2ee(
+        &checkout,
+        &state_home,
+        &["verify", "origin", "--key", key_path.to_str().unwrap()],
+    );
+    assert!(!verify_after_floor_loss.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_after_floor_loss.stderr)
+            .contains("continuity floor missing for previously used checkout"),
+        "{}",
+        String::from_utf8_lossy(&verify_after_floor_loss.stderr)
+    );
+    assert_eq!(
+        FilesystemStorage::new(&storage)
+            .read_head()
+            .unwrap()
+            .as_deref(),
+        Some(genesis_id.as_str())
+    );
 }
 
 #[cfg(unix)]

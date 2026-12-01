@@ -135,6 +135,7 @@ enum Command {
 struct Target {
     storage: StorageUrl,
     key: PathBuf,
+    resolved_remote: bool,
 }
 
 impl Target {
@@ -151,6 +152,7 @@ impl Target {
             }
             _ => None,
         };
+        let resolved_remote = configured.is_some();
         let (url, configured_key) = match (configured, repository) {
             (Some(url), Some(repository)) if url.starts_with("e2ee::") => {
                 let key = git_config(repository, &format!("remote.{target}.e2ee-key"), true)?;
@@ -176,6 +178,7 @@ impl Target {
         Ok(Self {
             storage: StorageUrl::parse(&url)?,
             key,
+            resolved_remote,
         })
     }
 }
@@ -187,6 +190,9 @@ fn checkout_for_target<'a>(
     let Some(local) = local else {
         return Ok(None);
     };
+    if target.resolved_remote {
+        return Ok(Some(local));
+    }
     let target_root = KeyFile::read(&target.key)?.repository_root.clone();
     let progress_path = local
         .git_dir()
@@ -333,6 +339,7 @@ fn run() -> Result<()> {
                 let target = Target {
                     storage,
                     key: std::path::absolute(key)?,
+                    resolved_remote: false,
                 };
                 let outcome = with_repository!(&target, |repository| match &local {
                     Some(local) => repository.initialize_in_checkout(local, &label),
