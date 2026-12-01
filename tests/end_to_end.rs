@@ -2961,46 +2961,30 @@ fn push_race_lost_to_another_device_is_a_conflict() {
     commit(&source, "second\n", "second");
     git(&source, &["branch", "feature"]);
     git(&source, &["tag", "-f", "v1"]);
-    let competitor_key = KeyFile::generate_for_repository(key.repository_root.clone()).unwrap();
+    let reader_key = KeyFile::generate_for_repository(key.repository_root.clone()).unwrap();
+    let reader_id = reader_key.device_id().unwrap();
+    let repository_root = key.repository_root.clone();
     setup
         .add_device(
-            competitor_key.public_device().unwrap(),
-            "competitor",
-            DeviceRoles::collaborator(),
+            reader_key.public_device().unwrap(),
+            "reader",
+            DeviceRoles::reader(),
         )
         .unwrap();
     let parent = setup.current_manifest().unwrap().0;
 
-    let competitor_source = temporary.path().join("competitor-source");
-    git(
-        temporary.path(),
-        &[
-            "clone",
-            "--quiet",
-            source.to_str().unwrap(),
-            competitor_source.to_str().unwrap(),
-        ],
-    );
     let competitor = EncryptedRepository::new(
         FilesystemStorage::new(&remote_path),
-        competitor_key,
+        key.clone(),
         temporary.path().join("competing-machine"),
     );
+    let reader_id_for_race = reader_id.clone();
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let raced = EncryptedRepository::new(
         AmbiguousStorage {
             inner: FilesystemStorage::new(&remote_path),
             before_result: Mutex::new(Some(Box::new(move |_, _, _| {
-                competitor
-                    .push_ref(
-                        &GitRepository::open(&competitor_source).unwrap(),
-                        "refs/heads/competitor",
-                        RefChange::Update {
-                            source: "refs/heads/main",
-                            force: false,
-                        },
-                    )
-                    .unwrap();
+                competitor.revoke_device(&reader_id_for_race).unwrap();
             }))),
             attempts: attempts.clone(),
         },
@@ -3050,14 +3034,32 @@ fn push_race_lost_to_another_device_is_a_conflict() {
     assert_eq!(conflict.actual.as_deref(), Some(current.as_str()));
 
     let manifest = setup.verify_ciphertext().unwrap();
-    assert_eq!(manifest.generation, 4, "only the competitor published");
+    assert_eq!(manifest.generation, 4, "only the revocation published");
     assert_eq!(
         manifest.refs.keys().collect::<Vec<_>>(),
-        ["refs/heads/competitor", "refs/heads/main", "refs/tags/v1"]
+        ["refs/heads/main", "refs/tags/v1"]
     );
     assert_eq!(
         manifest.refs["refs/heads/main"], manifest.refs["refs/tags/v1"],
         "main kept its pre-batch tip"
+    );
+    assert_eq!(
+        support::read_floor(&repository_root)["head_id"],
+        current,
+        "conflict resolution did not pin the authenticated revocation"
+    );
+    assert_eq!(
+        progress(&source)["binding"]["head_id"],
+        current,
+        "conflict resolution did not update the checkout binding"
+    );
+    assert!(
+        setup
+            .list_devices()
+            .unwrap()
+            .iter()
+            .find(|device| device.public.device_id == reader_id)
+            .is_some_and(|device| device.revoked_at.is_some())
     );
 }
 
@@ -3068,41 +3070,80 @@ fn server_rejected_after_receive_text_is_not_trusted() {
     initialize_git(&source);
     let storage = FilesystemStorage::new(temporary.path().join("storage"));
     let key = KeyFile::generate();
+    let repository_root = key.repository_root.clone();
     let state_dir = temporary.path().join("state");
     let setup = EncryptedRepository::new(storage.clone(), key.clone(), state_dir.clone());
     let parent = setup.initialize("owner").unwrap();
     commit(&source, "published\n", "published");
+    let competitor_source = temporary.path().join("competitor-source");
+    initialize_git(&competitor_source);
+    commit(&competitor_source, "descendant\n", "descendant");
+    let competitor = EncryptedRepository::new(
+        storage.clone(),
+        key.clone(),
+        temporary.path().join("competitor-state"),
+    );
 
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let repository = EncryptedRepository::new(
         AmbiguousStorage {
             inner: storage.clone(),
-            before_result: Mutex::new(Some(Box::new(|inner, expected, candidate| {
+            before_result: Mutex::new(Some(Box::new(move |inner, expected, candidate| {
                 inner.publish_head(expected, candidate).unwrap();
+                competitor
+                    .push_ref(
+                        &GitRepository::open(&competitor_source).unwrap(),
+                        "refs/heads/descendant",
+                        RefChange::Update {
+                            source: "refs/heads/main",
+                            force: false,
+                        },
+                    )
+                    .unwrap();
             }))),
             attempts: attempts.clone(),
         },
         key,
-        state_dir,
+        state_dir.clone(),
     );
     let source_repo = GitRepository::open(&source).unwrap();
-    let published = repository
-        .push_ref(
+    let outcome = repository
+        .push(
             &source_repo,
-            "refs/heads/main",
-            RefChange::Update {
-                source: "refs/heads/main",
-                force: false,
-            },
+            &[RefPush {
+                destination: "refs/heads/main",
+                change: RefChange::Update {
+                    source: "refs/heads/main",
+                    force: false,
+                },
+            }],
+            PushMode::Publish,
         )
         .unwrap();
 
     let (candidate, ambiguous_parent) = attempts.lock().unwrap().last().unwrap().clone();
-    assert_eq!(published, candidate);
+    assert!(matches!(outcome.refs.first(), Some(RefOutcome::Accepted)));
+    assert_eq!(outcome.publication.unwrap(), candidate);
     assert_eq!(ambiguous_parent.as_deref(), Some(parent.as_str()));
+    let latest = storage.read_head().unwrap().unwrap();
+    assert_ne!(latest, candidate);
+    let floor: serde_json::Value = serde_json::from_slice(
+        &fs::read(state_dir.join(&repository_root).join("continuity.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(floor["head_id"], latest);
     assert_eq!(
-        storage.read_head().unwrap().as_deref(),
-        Some(candidate.as_str())
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(
+                source
+                    .join(".git/git-remote-e2ee")
+                    .join(&repository_root)
+                    .join("progress.json")
+            )
+            .unwrap()
+        )
+        .unwrap()["binding"]["head_id"],
+        latest
     );
 }
 

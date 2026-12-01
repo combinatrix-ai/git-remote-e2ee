@@ -242,10 +242,12 @@ struct PushPublication<'a> {
 struct CommittedManifest {
     id: String,
     publication: HeadPublication,
+    resolved_head: Option<OpenedState>,
 }
 
 struct ManifestPublication<'a> {
     floor: &'a FloorGuard,
+    checkout: Option<&'a Checkout>,
     previous: Option<&'a OpenedState>,
     policy: &'a PolicyState,
     parent_policy: Option<&'a PolicyState>,
@@ -573,11 +575,12 @@ impl<S: Storage> EncryptedRepository<S> {
     fn resolve_ambiguous_publication(
         &self,
         floor: &FloorGuard,
+        checkout: Option<&Checkout>,
         attempt: AmbiguousPublication,
         candidate_id: &str,
         parent_id: Option<&str>,
         candidate_generation: u64,
-    ) -> Result<HeadPublication> {
+    ) -> Result<(HeadPublication, OpenedState)> {
         if attempt.candidate_id != candidate_id || attempt.parent_id.as_deref() != parent_id {
             return Err(PublicationUnknown {
                 manifest_id: candidate_id.to_owned(),
@@ -588,42 +591,95 @@ impl<S: Storage> EncryptedRepository<S> {
             }
             .into());
         }
+        if attempt.resolution_is_blocked() {
+            return Err(PublicationUnknown {
+                manifest_id: candidate_id.to_owned(),
+                source: attempt.source.context(
+                    "storage could not restore the carrier checkout after the failed push",
+                ),
+            }
+            .into());
+        }
 
         let ambiguous_context = format!("storage reported: {:#}", attempt.source);
-        let resolution = (|| -> Result<Option<String>> {
+        let resolution = (|| -> Result<(Option<String>, OpenedState)> {
             publication_failpoint("publication-resolution")?;
-            self.storage.refresh()?;
+            self.storage.prepare_publication_resolution(&attempt)?;
             let pinned = floor.read()?;
             let chain = self.read_current_chain(pinned.as_ref(), false)?;
             let chain = self.validate_current_chain(chain, pinned.as_ref(), false)?;
-            for state in chain {
-                if state.manifest.generation == candidate_generation {
-                    if state.id == candidate_id && state.manifest.previous.as_deref() == parent_id {
-                        return Ok(None);
-                    }
-                    return Ok(Some(state.id));
-                }
-            }
-            bail!(
-                "authenticated storage chain did not reach candidate generation {candidate_generation}"
-            )
+            let latest = chain
+                .first()
+                .context("authenticated storage chain is empty")?
+                .clone();
+            let Some(at_generation) = chain
+                .iter()
+                .find(|state| state.manifest.generation == candidate_generation)
+            else {
+                bail!(
+                    "authenticated storage chain did not reach candidate generation {candidate_generation}"
+                )
+            };
+            Ok((
+                (at_generation.id != candidate_id).then(|| at_generation.id.clone()),
+                latest,
+            ))
         })();
 
         match resolution {
-            Ok(None) => Ok(HeadPublication::default()),
-            Ok(Some(actual)) => Err(anyhow::Error::new(CasConflict {
-                expected: parent_id.map(ToOwned::to_owned),
-                actual: Some(actual),
-            })
-            .context(format!(
-                "authenticated storage chain reached candidate generation {candidate_generation} without candidate manifest {candidate_id}"
-            ))),
+            Ok((None, latest)) => Ok((HeadPublication::default(), latest)),
+            Ok((Some(actual), latest)) => {
+                if let Err(error) = self.pin_authenticated_head(floor, checkout, &latest) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "e2ee: warning: authenticated storage head {}; continuity floor or checkout binding update failed: {error:#}",
+                        latest.id
+                    );
+                }
+                Err(anyhow::Error::new(CasConflict {
+                    expected: parent_id.map(ToOwned::to_owned),
+                    actual: Some(actual),
+                })
+                .context(format!(
+                    "authenticated storage chain reached candidate generation {candidate_generation} without candidate manifest {candidate_id}"
+                )))
+            }
             Err(error) => Err(PublicationUnknown {
                 manifest_id: candidate_id.to_owned(),
                 source: error.context(ambiguous_context),
             }
             .into()),
         }
+    }
+
+    fn pin_authenticated_head(
+        &self,
+        floor: &FloorGuard,
+        checkout: Option<&Checkout>,
+        head: &OpenedState,
+    ) -> Result<()> {
+        floor.upgrade()?;
+        publication_failpoint("continuity-floor")?;
+        floor.advance(ContinuityFloor::at(
+            &head.id,
+            &head.manifest,
+            head.policy.to_bytes()?,
+        ))?;
+        if let Some(checkout) = checkout {
+            let (mut progress, _) = checkout.read_with_presence()?;
+            let accepted_floor = floor
+                .read()?
+                .context("authenticated checkout did not retain its continuity floor")?;
+            progress.binding = Some(CheckoutBinding {
+                floor_id: accepted_floor.floor_id,
+                head_id: head.id.clone(),
+                generation: head.manifest.generation,
+                policy_generation: head.manifest.policy_generation,
+            });
+            publication_failpoint("checkout-progress")?;
+            checkout.write(progress)?;
+        }
+        Ok(())
     }
 
     fn validate_checkout_binding(
@@ -692,20 +748,21 @@ impl<S: Storage> EncryptedRepository<S> {
         let (genesis, id) = self
             .prepare_genesis(&floor, owner_label)
             .map_err(InitializeError::BeforePublication)?;
-        let publication = match self.storage.publish_head(None, &id) {
-            Ok(publication) => publication,
+        let (publication, resolved_head) = match self.storage.publish_head(None, &id) {
+            Ok(publication) => (publication, None),
             Err(HeadPublicationFailure::Rejected(error)) => {
                 return Err(InitializeError::BeforePublication(error));
             }
             Err(HeadPublicationFailure::Ambiguous(attempt)) => {
                 match self.resolve_ambiguous_publication(
                     &floor,
+                    checkout.as_ref(),
                     attempt,
                     &id,
                     None,
                     genesis.generation,
                 ) {
-                    Ok(publication) => publication,
+                    Ok((publication, head)) => (publication, Some(head)),
                     Err(error) if error.downcast_ref::<PublicationUnknown>().is_some() => {
                         return Err(InitializeError::PublicationUncertain(error));
                     }
@@ -714,11 +771,28 @@ impl<S: Storage> EncryptedRepository<S> {
             }
         };
         warn_publication_bookkeeping(&id, &publication);
+        let pinned_head_id = resolved_head
+            .as_ref()
+            .map_or(id.as_str(), |head| head.id.as_str());
+        let pinned_manifest = resolved_head
+            .as_ref()
+            .map_or(&genesis, |head| &head.manifest);
+        let pinned_policy = match resolved_head.as_ref() {
+            Some(head) => {
+                head.policy
+                    .to_bytes()
+                    .map_err(|error| InitializeError::AfterPublication {
+                        id: id.clone(),
+                        error,
+                    })?
+            }
+            None => genesis.introduced_policy.clone().expect("genesis policy"),
+        };
         floor
             .advance(ContinuityFloor::at(
-                &id,
-                &genesis,
-                genesis.introduced_policy.clone().expect("genesis policy"),
+                pinned_head_id,
+                pinned_manifest,
+                pinned_policy,
             ))
             .map_err(|error| InitializeError::AfterPublication {
                 id: id.clone(),
@@ -736,12 +810,15 @@ impl<S: Storage> EncryptedRepository<S> {
                     id: id.clone(),
                     error,
                 })?;
+            let (head_id, manifest) = resolved_head
+                .as_ref()
+                .map_or((&id, &genesis), |head| (&head.id, &head.manifest));
             let progress = CheckoutProgress {
                 binding: Some(CheckoutBinding {
                     floor_id: accepted_floor.floor_id,
-                    head_id: id.clone(),
-                    generation: genesis.generation,
-                    policy_generation: genesis.policy_generation,
+                    head_id: head_id.clone(),
+                    generation: manifest.generation,
+                    policy_generation: manifest.policy_generation,
                 }),
                 ..CheckoutProgress::default()
             };
@@ -896,6 +973,7 @@ impl<S: Storage> EncryptedRepository<S> {
         let floor_policy = next_policy.to_bytes()?;
         let committed = match self.commit_manifest(ManifestPublication {
             floor: &floor,
+            checkout: checkout.as_ref(),
             previous: Some(current),
             policy: &next_policy,
             parent_policy: Some(&current.policy),
@@ -922,8 +1000,19 @@ impl<S: Storage> EncryptedRepository<S> {
         };
         let manifest_id = committed.id;
         warn_publication_bookkeeping(&manifest_id, &committed.publication);
-        let floor_update = publication_failpoint("continuity-floor")
-            .and_then(|()| floor.advance(ContinuityFloor::at(&manifest_id, &next, floor_policy)));
+        let floor_update = (|| {
+            let (floor_head_id, floor_manifest, floor_policy) =
+                match committed.resolved_head.as_ref() {
+                    Some(head) => (&head.id, &head.manifest, head.policy.to_bytes()?),
+                    None => (&manifest_id, &next, floor_policy),
+                };
+            publication_failpoint("continuity-floor")?;
+            floor.advance(ContinuityFloor::at(
+                floor_head_id,
+                floor_manifest,
+                floor_policy,
+            ))
+        })();
         if let Err(error) = floor_update {
             if floor_failure_is_error {
                 return Err(RevocationRecoveryNeeded::generic(
@@ -945,11 +1034,15 @@ impl<S: Storage> EncryptedRepository<S> {
                 warn_published_step(&manifest_id, "checkout floor identity unavailable");
                 return Ok((manifest_id, next_policy.id));
             };
+            let (binding_head_id, binding_manifest) = committed
+                .resolved_head
+                .as_ref()
+                .map_or((&manifest_id, &next), |head| (&head.id, &head.manifest));
             progress.binding = Some(CheckoutBinding {
                 floor_id,
-                head_id: manifest_id.clone(),
-                generation: next.generation,
-                policy_generation: next.policy_generation,
+                head_id: binding_head_id.clone(),
+                generation: binding_manifest.generation,
+                policy_generation: binding_manifest.policy_generation,
             });
             let progress_write = publication_failpoint("checkout-progress")
                 .and_then(|()| checkout.write(progress.clone()));
@@ -1167,6 +1260,7 @@ impl<S: Storage> EncryptedRepository<S> {
         let floor_policy = current.policy.to_bytes()?;
         let committed = self.commit_manifest(ManifestPublication {
             floor,
+            checkout: Some(checkout),
             previous: Some(current),
             policy: &current.policy,
             parent_policy: None,
@@ -1176,8 +1270,19 @@ impl<S: Storage> EncryptedRepository<S> {
         })?;
         let next_id = committed.id;
         warn_publication_bookkeeping(&next_id, &committed.publication);
-        let floor_update = publication_failpoint("continuity-floor")
-            .and_then(|()| floor.advance(ContinuityFloor::at(&next_id, &next, floor_policy)));
+        let floor_update = (|| {
+            let (floor_head_id, floor_manifest, floor_policy) =
+                match committed.resolved_head.as_ref() {
+                    Some(head) => (&head.id, &head.manifest, head.policy.to_bytes()?),
+                    None => (&next_id, &next, floor_policy),
+                };
+            publication_failpoint("continuity-floor")?;
+            floor.advance(ContinuityFloor::at(
+                floor_head_id,
+                floor_manifest,
+                floor_policy,
+            ))
+        })();
         if floor_update.is_err() {
             warn_published_step(&next_id, "continuity floor not saved");
             return Ok(next_id);
@@ -1190,13 +1295,20 @@ impl<S: Storage> EncryptedRepository<S> {
             warn_published_step(&next_id, "checkout floor identity unavailable");
             return Ok(next_id);
         };
+        let (binding_head_id, binding_manifest) = committed
+            .resolved_head
+            .as_ref()
+            .map_or((&next_id, &next), |head| (&head.id, &head.manifest));
         progress.binding = Some(CheckoutBinding {
             floor_id,
-            head_id: next_id.clone(),
-            generation: next.generation,
-            policy_generation: next.policy_generation,
+            head_id: binding_head_id.clone(),
+            generation: binding_manifest.generation,
+            policy_generation: binding_manifest.policy_generation,
         });
-        if progress.verified_refs == current.manifest.refs && git::has_complete_object_graph(repo) {
+        if committed.resolved_head.is_none()
+            && progress.verified_refs == current.manifest.refs
+            && git::has_complete_object_graph(repo)
+        {
             // Shallow repositories can omit history, so they cannot advance
             // the verified frontier after publishing a new ref.
             progress.verified_refs = next.refs;
@@ -2433,6 +2545,7 @@ impl<S: Storage> EncryptedRepository<S> {
     fn commit_manifest(&self, publication: ManifestPublication<'_>) -> Result<CommittedManifest> {
         let ManifestPublication {
             floor,
+            checkout,
             previous,
             policy,
             parent_policy,
@@ -2452,11 +2565,26 @@ impl<S: Storage> EncryptedRepository<S> {
         )?;
         let _cas_timer = trace::Span::new("manifest_compare_and_swap_publish");
         match self.storage.publish_head(parent_id, &id) {
-            Ok(publication) => Ok(CommittedManifest { id, publication }),
+            Ok(publication) => Ok(CommittedManifest {
+                id,
+                publication,
+                resolved_head: None,
+            }),
             Err(HeadPublicationFailure::Rejected(error)) => Err(error),
             Err(HeadPublicationFailure::Ambiguous(attempt)) => self
-                .resolve_ambiguous_publication(floor, attempt, &id, parent_id, candidate_generation)
-                .map(|publication| CommittedManifest { id, publication }),
+                .resolve_ambiguous_publication(
+                    floor,
+                    checkout,
+                    attempt,
+                    &id,
+                    parent_id,
+                    candidate_generation,
+                )
+                .map(|(publication, resolved_head)| CommittedManifest {
+                    id,
+                    publication,
+                    resolved_head: Some(resolved_head),
+                }),
         }
     }
 
