@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use git_remote_e2ee::continuity::default_state_dir;
 use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
+use git_remote_e2ee::git::ensure_sha1_inner_repository;
 use git_remote_e2ee::gitcmd::GitRepository;
 use git_remote_e2ee::policy::{DeviceRoles, validate_device_label};
 use git_remote_e2ee::repository::{EncryptedRepository, InitializeError, RecoveryReport};
@@ -312,6 +313,9 @@ fn run() -> Result<()> {
             };
             validate_device_label(&label)?;
             let local = GitRepository::from_environment()?;
+            if let Some(local) = &local {
+                ensure_sha1_inner_repository(local)?;
+            }
             if let Some(local) = &local
                 && git_config(local, &format!("remote.{name}.url"), false)?.is_some()
             {
