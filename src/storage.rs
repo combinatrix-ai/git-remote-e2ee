@@ -2500,21 +2500,43 @@ fn read_carrier_file_at(cache: &Path, commit: &str, name: &str, max_bytes: u64) 
     }
     let object_id =
         std::str::from_utf8(object_id).context("carrier file object ID is not UTF-8")?;
-    let size = cache_git_output(cache, &["cat-file", "-s", object_id])?;
-    ensure_git_success(&size, "read fetched carrier root file size")?;
-    let size = std::str::from_utf8(&size.stdout)?
-        .trim()
-        .parse::<u64>()
-        .context("fetched carrier root file size is invalid")?;
+    let repo = GitRepository::owned_git_dir(cache);
+    let mut check = CatFile::batch_check(&repo)?;
+    let checked = check.request(object_id)?;
+    check.finish()?;
+    let (checked_id, size) = match checked {
+        BatchHeader::Missing => bail!("fetched carrier root file object is missing"),
+        BatchHeader::Object { kind, .. } if kind != GitObjectType::Blob => {
+            return Ok(Bounded::NotRegular);
+        }
+        BatchHeader::Object { id, size, .. } => (id, size),
+    };
+    if checked_id != object_id {
+        bail!("fetched carrier root file object ID changed while checking")
+    }
     if size > max_bytes {
         return Ok(Bounded::Oversized);
     }
-    let content = cache_git_output(cache, &["cat-file", "blob", object_id])?;
-    ensure_git_success(&content, "read fetched carrier root file")?;
-    if content.stdout.len() as u64 != size {
+
+    let mut cat = CatFile::batch(&repo)?;
+    let (id, kind, body_size) = match cat.request(object_id)? {
+        BatchHeader::Missing => bail!("fetched carrier root file object is missing"),
+        BatchHeader::Object { id, kind, size } => (id, kind, size),
+    };
+    if kind != GitObjectType::Blob {
+        return Ok(Bounded::NotRegular);
+    }
+    if id != checked_id || body_size != size {
+        bail!("fetched carrier root file object changed while reading")
+    }
+    let mut content = Vec::with_capacity(size as usize);
+    cat.body().take(size).read_to_end(&mut content)?;
+    cat.end_body()?;
+    cat.finish()?;
+    if content.len() as u64 != size {
         bail!("fetched carrier root file size changed while reading")
     }
-    Ok(Bounded::Within(content.stdout))
+    Ok(Bounded::Within(content))
 }
 
 fn check_carrier_format_at(cache: &Path, commit: &str, location: &str) -> Result<()> {
@@ -2858,6 +2880,76 @@ mod tests {
             let result = carrier_head_confirms_publication(&carrier, &commit, &candidate_manifest);
             assert!(result.is_err(), "unsupported carrier FORMAT confirmed HEAD");
         }
+    }
+
+    #[test]
+    fn carrier_head_rejects_a_tag_object_in_the_tree() {
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().join("worktree");
+        let carrier = directory.path().join("carrier.git");
+        fs::create_dir(&worktree).unwrap();
+        run_test_git(&worktree, &["init", "-q", "-b", "main"]);
+        run_test_git(&worktree, &["config", "user.name", "Publication Test"]);
+        run_test_git(
+            &worktree,
+            &["config", "user.email", "publication@example.invalid"],
+        );
+
+        fs::write(worktree.join("FORMAT"), STORAGE_FORMAT).unwrap();
+        let format_blob = run_test_git(&worktree, &["hash-object", "-w", "FORMAT"]);
+        run_test_git(
+            &worktree,
+            &["tag", "-a", "format-tag", "-m", "tagged blob", &format_blob],
+        );
+        let tag_object = run_test_git(&worktree, &["rev-parse", "refs/tags/format-tag"]);
+        run_test_git(
+            &worktree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                &format_blob,
+                "FORMAT",
+            ],
+        );
+        run_test_git(
+            &worktree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                &tag_object,
+                "HEAD",
+            ],
+        );
+        let tree = run_test_git(&worktree, &["write-tree"]);
+        let commit = run_test_git(&worktree, &["commit-tree", &tree, "-m", "carrier"]);
+        run_test_git(&worktree, &["update-ref", "refs/heads/main", &commit]);
+        let head_entry = run_test_git(&worktree, &["ls-tree", &commit, "--", "HEAD"]);
+        assert!(
+            head_entry.contains(" blob "),
+            "unexpected HEAD tree entry: {head_entry}"
+        );
+        run_test_git(
+            directory.path(),
+            &[
+                "clone",
+                "--bare",
+                worktree.to_str().unwrap(),
+                carrier.to_str().unwrap(),
+            ],
+        );
+
+        assert!(matches!(
+            read_carrier_file_at(&carrier, &commit, "HEAD", MAX_HEAD_BYTES).unwrap(),
+            Bounded::NotRegular
+        ));
+        assert!(
+            carrier_head_confirms_publication(&carrier, &commit, &tag_object).is_err(),
+            "tree entry pointing at an annotated tag confirmed a carrier HEAD"
+        );
     }
 
     #[test]
