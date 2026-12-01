@@ -766,7 +766,7 @@ fn confirmed_publish_survives_local_bookkeeping_failure() {
 }
 
 #[test]
-fn uncertain_publication_reports_unknown() {
+fn interrupted_push_whose_candidate_was_published_is_confirmed() {
     if env::var_os(WORKER_ENV).is_some() {
         run_push_worker(false);
         return;
@@ -774,7 +774,7 @@ fn uncertain_publication_reports_unknown() {
 
     let temporary = tempfile::tempdir().unwrap();
     let output = child_test(
-        "uncertain_publication_reports_unknown",
+        "interrupted_push_whose_candidate_was_published_is_confirmed",
         temporary.path(),
         Some("carrier-confirmation"),
     );
@@ -785,21 +785,25 @@ fn uncertain_publication_reports_unknown() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: PushResult = load_result(temporary.path());
-    assert_ne!(result.exit_code, Some(0), "{}", result.stdout);
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
     assert_ne!(result.before, result.after, "storage HEAD did not move");
     assert!(
-        result.stderr.contains("publication outcome unknown")
-            && result.stderr.contains(&format!(
-                "fetch to see whether {} was published",
-                result.after
-            )),
+        result
+            .stdout
+            .lines()
+            .any(|line| line.contains("refs/heads/main") && !line.starts_with('!')),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        !result.stderr.contains("publication outcome unknown"),
         "{}",
         result.stderr
     );
 }
 
 #[test]
-fn spawned_carrier_push_wait_error_is_unknown_with_candidate_id() {
+fn spawned_carrier_push_wait_error_is_resolved_from_storage() {
     if env::var_os(WORKER_ENV).is_some() {
         run_push_worker(false);
         return;
@@ -807,7 +811,7 @@ fn spawned_carrier_push_wait_error_is_unknown_with_candidate_id() {
 
     let temporary = tempfile::tempdir().unwrap();
     let output = child_test(
-        "spawned_carrier_push_wait_error_is_unknown_with_candidate_id",
+        "spawned_carrier_push_wait_error_is_resolved_from_storage",
         temporary.path(),
         Some("carrier-push-wait"),
     );
@@ -818,6 +822,20 @@ fn spawned_carrier_push_wait_error_is_unknown_with_candidate_id() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: PushResult = load_result(temporary.path());
+    if result.after != result.before {
+        assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+        assert!(
+            result.stdout.contains("refs/heads/main"),
+            "{}",
+            result.stdout
+        );
+        assert!(
+            !result.stderr.contains("publication outcome unknown"),
+            "{}",
+            result.stderr
+        );
+        return;
+    }
     assert_ne!(result.exit_code, Some(0), "{}", result.stdout);
     let candidate_id = result
         .stderr
@@ -928,7 +946,7 @@ fn revoke_with_unknown_publication_prints_placeholder_recovery() {
     let output = child_test(
         "revoke_with_unknown_publication_prints_placeholder_recovery",
         temporary.path(),
-        Some("carrier-confirmation"),
+        Some("carrier-confirmation,publication-resolution"),
     );
     assert!(
         output.status.success(),
@@ -984,7 +1002,7 @@ fn public_revoke_api_unknown_error_gives_safe_recovery_guidance() {
     let output = child_test(
         "public_revoke_api_unknown_error_gives_safe_recovery_guidance",
         temporary.path(),
-        Some("carrier-confirmation"),
+        Some("carrier-confirmation,publication-resolution"),
     );
     assert!(
         output.status.success(),
