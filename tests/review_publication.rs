@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use git_remote_e2ee::crypto::KeyFile;
 use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::EncryptedRepository;
+use git_remote_e2ee::repository::{EncryptedRepository, InitializeError};
 use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 
 const WORKER_ENV: &str = "REVIEW_PUBLICATION_WORKER";
@@ -72,6 +72,12 @@ struct CliBookkeepingResult {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DirectoryPublicationResult {
     manifest_id: String,
+    storage_head: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DirectoryFsyncResult {
+    outcome: String,
     storage_head: String,
 }
 
@@ -651,6 +657,32 @@ fn run_directory_lock_release_worker() {
     .unwrap();
 }
 
+fn run_directory_parent_fsync_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let storage_path = root.join("directory-storage");
+    let storage = FilesystemStorage::new(&storage_path);
+    let repository = EncryptedRepository::new(
+        storage.clone(),
+        KeyFile::generate(),
+        root.join("state/git-e2ee"),
+    );
+    let outcome = match repository.initialize("owner") {
+        Ok(id) => format!("published {id}"),
+        Err(InitializeError::PublicationUncertain(error)) => format!("{error:#}"),
+        Err(error) => format!("{error}"),
+    };
+    let storage_head = storage.read_head().unwrap().unwrap();
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&DirectoryFsyncResult {
+            outcome,
+            storage_head,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 fn run_expected_verify_budget_worker() {
     let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
     let setup = setup_push(&root);
@@ -800,6 +832,51 @@ fn interrupted_push_whose_candidate_was_published_is_confirmed() {
         "{}",
         result.stderr
     );
+}
+
+#[test]
+fn carrier_resolution_stays_unknown_without_a_fresh_authoritative_view() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_push_worker(false);
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    for (directory, failpoint) in [
+        (
+            "restore-failed",
+            "carrier-confirmation,carrier-checkout-restore",
+        ),
+        (
+            "refresh-failed",
+            "carrier-confirmation,carrier-resolution-refresh",
+        ),
+    ] {
+        let root = temporary.path().join(directory);
+        let output = child_test(
+            "carrier_resolution_stays_unknown_without_a_fresh_authoritative_view",
+            &root,
+            Some(failpoint),
+        );
+        assert!(
+            output.status.success(),
+            "worker failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: PushResult = load_result(&root);
+        assert_ne!(result.exit_code, Some(0), "{}", result.stdout);
+        assert_ne!(result.after, result.before, "candidate was not published");
+        assert!(
+            result.stderr.contains("publication outcome unknown")
+                && result.stderr.contains(&format!(
+                    "fetch to see whether {} was published",
+                    result.after
+                )),
+            "{}",
+            result.stderr
+        );
+    }
 }
 
 #[test]
@@ -1117,6 +1194,36 @@ fn directory_lock_release_failure_warns_after_confirmed_publication() {
         )),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn directory_head_is_unknown_when_parent_fsync_retry_fails() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_directory_parent_fsync_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "directory_head_is_unknown_when_parent_fsync_retry_fails",
+        temporary.path(),
+        Some("directory-parent-fsync,directory-parent-fsync-retry"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: DirectoryFsyncResult = load_result(temporary.path());
+    assert!(
+        result.outcome.contains(&format!(
+            "publication outcome unknown; fetch to see whether {} was published",
+            result.storage_head
+        )),
+        "{}",
+        result.outcome
     );
 }
 

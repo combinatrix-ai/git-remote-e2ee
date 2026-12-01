@@ -55,7 +55,9 @@ request limits, and provider-specific policy.
 Publication recovery tests use the hidden `GIT_REMOTE_E2EE_TEST_FAIL_PUBLICATION`
 environment variable in child processes. Its supported values are
 `carrier-cache-update`, `carrier-confirmation`, `carrier-push-wait`,
-`publication-resolution`, `continuity-floor`, `checkout-progress`, and
+`carrier-checkout-restore`, `carrier-resolution-refresh`,
+`publication-resolution`, `directory-parent-fsync`,
+`directory-parent-fsync-retry`, `continuity-floor`, `checkout-progress`, and
 `directory-lock-release`. Multiple stages can be selected with a comma-separated
 value. It injects a local failure after or during publication; tests that use it
 are compiled only with debug assertions, and release builds ignore it.
