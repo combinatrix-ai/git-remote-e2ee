@@ -43,6 +43,23 @@ pub fn resolve_ref(repo: &GitRepository, reference: &str) -> Result<String> {
     git_text(repo, &["rev-parse", "--verify", reference])
 }
 
+pub fn ensure_sha1_inner_repository(repo: &GitRepository) -> Result<()> {
+    let output = repo
+        .git()
+        .args(["rev-parse", "--show-object-format"])
+        .output()
+        .context("could not determine inner Git object format")?;
+    if !output.status.success() {
+        bail!("could not determine inner Git object format")
+    }
+    let format = String::from_utf8(output.stdout)?;
+    let format = format.trim();
+    if format != "sha1" {
+        bail!("unsupported inner Git object format: {format}")
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InnerRefKind {
     Branch,
@@ -79,14 +96,16 @@ pub fn validate_inner_refs(refs: &BTreeMap<String, String>) -> Result<()> {
     for (reference, object) in refs {
         validate_inner_ref(reference)?;
         if !is_object_id(object) {
-            bail!("ref {reference} points at {object:?}, which is not a Git object ID")
+            bail!(
+                "ref {reference} points at {object:?}, which is not a Git object ID supported by this version (expected a 40-digit SHA-1 ID)"
+            )
         }
     }
     Ok(())
 }
 
 fn is_object_id(object: &str) -> bool {
-    matches!(object.len(), 40 | 64)
+    object.len() == 40
         && object
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))

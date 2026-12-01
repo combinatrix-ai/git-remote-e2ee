@@ -360,6 +360,7 @@ impl<S: Storage> EncryptedRepository<S> {
     /// remote name, so `git remote rename` or a second remote for the same
     /// encrypted repository shares it.
     fn open_checkout(&self, repo: &GitRepository) -> Result<Checkout> {
+        git::ensure_sha1_inner_repository(repo)?;
         let directory = repo
             .git_dir()
             .join("git-remote-e2ee")

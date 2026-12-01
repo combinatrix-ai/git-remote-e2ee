@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use git_remote_e2ee::continuity::default_state_dir;
 use git_remote_e2ee::crypto::KeyFile;
+use git_remote_e2ee::git::ensure_sha1_inner_repository;
 use git_remote_e2ee::gitcmd::GitRepository;
 use git_remote_e2ee::repository::{
     EncryptedRepository, PushMode, PushRejection, ReadOnlyDevice, RefChange, RefOutcome, RefPush,
@@ -31,6 +32,7 @@ fn run() -> Result<()> {
 
     let local = GitRepository::from_environment()?
         .context("the e2ee remote helper must run inside a Git repository")?;
+    ensure_sha1_inner_repository(&local)?;
     let state_dir = default_state_dir()?;
     let key_path = configured_key_path(&local, &remote_name)?;
     let key = KeyFile::read(&key_path)?;
