@@ -87,9 +87,17 @@ pub struct PublishedContinuityFloorNotSaved {
     pub source: anyhow::Error,
 }
 
+// Release builds compile the failpoint out, so the variable cannot make a
+// shipped binary misreport a publication.
+#[cfg(debug_assertions)]
 pub(crate) fn publication_failpoint(stage: &str) -> anyhow::Result<()> {
     if std::env::var("GIT_REMOTE_E2EE_TEST_FAIL_PUBLICATION").is_ok_and(|value| value == stage) {
         anyhow::bail!("injected publication failure at {stage}")
     }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn publication_failpoint(_stage: &str) -> anyhow::Result<()> {
     Ok(())
 }
