@@ -269,12 +269,12 @@ fn check_storage_format(location: &str, format: Option<&[u8]>, head_present: boo
             }
         }
     };
-    bail!(
+    bail!(Unsupported(format!(
         "storage at {} uses format {}; this git-remote-e2ee reads format {}",
         redact_carrier_address(location),
         safe_diagnostic(&found),
         crate::FORMAT_VERSION
-    )
+    )))
 }
 
 /// Reads a small root file through the bounded opener.
@@ -526,6 +526,87 @@ impl Storage for FilesystemStorage {
             head_id: head.as_ref().and_then(StoredHead::head_id),
             head,
         })
+    }
+
+    fn recovery_history(
+        &self,
+        _max_commits: usize,
+        max_manifest_bytes: u64,
+        max_candidates: usize,
+    ) -> Result<Option<RecoveryHistory>> {
+        let directory = self.root.join(ObjectKind::Manifest.directory());
+        let mut prefixes = Vec::new();
+        for entry in fs::read_dir(&directory)
+            .with_context(|| format!("list manifests in {}", directory.display()))?
+        {
+            prefixes.push(entry?);
+            if prefixes.len() > max_candidates {
+                bail!(BudgetExhausted(
+                    "directory recovery candidate budget exhausted".to_owned()
+                ))
+            }
+        }
+        prefixes.sort_by_key(|entry| entry.file_name());
+
+        let mut ids = Vec::new();
+        let mut scanned_objects = 0;
+        for prefix in prefixes {
+            if !prefix.file_type()?.is_dir() {
+                continue;
+            }
+            let prefix_name = prefix.file_name();
+            let Some(prefix_name) = prefix_name.to_str() else {
+                continue;
+            };
+            if prefix_name.len() != 2
+                || !prefix_name
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                continue;
+            }
+            let mut objects = Vec::new();
+            for entry in fs::read_dir(prefix.path())
+                .with_context(|| format!("list manifests in {}", prefix.path().display()))?
+            {
+                scanned_objects += 1;
+                if scanned_objects > max_candidates {
+                    bail!(BudgetExhausted(
+                        "directory recovery candidate budget exhausted".to_owned()
+                    ))
+                }
+                objects.push(entry?);
+            }
+            objects.sort_by_key(|entry| entry.file_name());
+            for object in objects {
+                if !object.file_type()?.is_file() {
+                    continue;
+                }
+                let name = object.file_name();
+                let Some(id) = name.to_str() else {
+                    continue;
+                };
+                if id.len() == 64 && id.starts_with(prefix_name) && validate_id(id).is_ok() {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+
+        let mut history = RecoveryHistory::default();
+        for id in ids {
+            let bytes = self.get_object(ObjectKind::Manifest, &id)?;
+            history.manifest_bytes_read = history
+                .manifest_bytes_read
+                .checked_add(bytes.len() as u64)
+                .context("directory recovery manifest byte count overflow")?;
+            if history.manifest_bytes_read > max_manifest_bytes {
+                bail!(BudgetExhausted(
+                    "directory recovery manifest byte budget exhausted".to_owned()
+                ))
+            }
+            history.manifests.insert(id, bytes);
+        }
+        Ok(Some(history))
     }
 }
 

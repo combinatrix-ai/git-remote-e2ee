@@ -273,10 +273,12 @@ git-e2ee recover origin
 ```
 
 It classifies the storage head (valid, invalid, unverifiable, unsupported,
-unavailable, or discontinuous) and lists the authenticated states it found
-after this machine's continuity floor, any replays, and any fork. If the
-storage head has an authenticated chain continuous with the floor, the report
-also advances that floor. The floor is this machine's
+unavailable, or discontinuous). With a local continuity floor, it lists the
+verified descendants, replays, and forks visible in the backend's bounded
+history, including when the current head is invalid or discontinuous. A
+carrier report says discovery is incomplete if its visible history omits the
+floor. A valid head is reported as healthy without a candidate search; the
+report may advance this machine's local floor. The floor is this machine's
 `$XDG_STATE_HOME/git-e2ee/<repository-root>/continuity.json`; a machine that
 never used the repository has none, and the report says freshness and fork
 identity are unverified. A signer read from an invalid head is labelled only

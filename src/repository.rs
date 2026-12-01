@@ -1389,13 +1389,20 @@ impl<S: Storage> EncryptedRepository<S> {
             freshness_unverified: local_floor.is_none(),
             blocked_reason: None,
         };
+        let mut authenticated_same_root_discontinuity = false;
         let observation = match self.storage.observe_head() {
             Ok(observation) => observation,
             Err(error) => {
                 if error.is::<BudgetExhausted>() {
                     return Err(error).context("bounded recovery discovery failed");
                 }
-                report.reason = format!("storage head is unavailable: {error:#}");
+                let (class, reason) = classify_recovery_error(&error);
+                report.classification = class;
+                report.reason = match class {
+                    RecoveryClass::Unsupported => format!("storage head is unsupported: {reason}"),
+                    RecoveryClass::Unavailable => format!("storage head is unavailable: {reason}"),
+                    _ => reason,
+                };
                 return Ok(report);
             }
         };
@@ -1461,6 +1468,12 @@ impl<S: Storage> EncryptedRepository<S> {
                         }
                         Err(error) => {
                             report.classification = RecoveryClass::Discontinuous;
+                            authenticated_same_root_discontinuity = local_floor
+                                .as_ref()
+                                .zip(chain.first())
+                                .is_some_and(|(floor, head)| {
+                                    head.manifest.repository_root == floor.repository_root
+                                });
                             report.reason =
                                 format!("authenticated storage head is discontinuous: {error:#}");
                         }
@@ -1526,24 +1539,23 @@ impl<S: Storage> EncryptedRepository<S> {
                 report.classification,
                 &report.reason,
             )?;
-        } else {
+        }
+        let search_candidates = report.classification == RecoveryClass::Invalid
+            || (report.classification == RecoveryClass::Discontinuous
+                && authenticated_same_root_discontinuity);
+        if !search_candidates {
             report.blocked_reason = Some(match report.classification {
-                RecoveryClass::Valid => {
-                    "the storage head is already valid; recovery is not needed".to_owned()
-                }
+                RecoveryClass::Valid => return Ok(report),
                 RecoveryClass::Unverifiable => {
-                    "the storage head cannot be opened by this device; recovery is forbidden"
+                    "the storage head cannot be opened by this device; candidate discovery is forbidden"
                         .to_owned()
                 }
                 RecoveryClass::Unsupported => {
-                    "the storage head uses an unsupported format; recovery is forbidden".to_owned()
+                    "the storage head uses an unsupported format".to_owned()
                 }
-                RecoveryClass::Unavailable => {
-                    "required storage data is unavailable; recovery is forbidden".to_owned()
-                }
+                RecoveryClass::Unavailable => "required storage data is unavailable".to_owned(),
                 RecoveryClass::Discontinuous => {
-                    "the storage head is discontinuous with the local floor; recovery is forbidden"
-                        .to_owned()
+                    "the storage head is discontinuous with the local floor".to_owned()
                 }
                 RecoveryClass::Invalid => unreachable!(),
             });
@@ -1565,7 +1577,9 @@ impl<S: Storage> EncryptedRepository<S> {
             MAX_RECOVERY_MANIFEST_BYTES.min(budget.byte_limit.saturating_sub(budget.bytes_read)),
             MAX_RECOVERY_CANDIDATES,
         )?;
-        let carrier_history = history.is_some();
+        let carrier_history = history
+            .as_ref()
+            .is_some_and(|history| !history.commits.is_empty());
         let history = history.unwrap_or_default();
         if history.commits.len() > MAX_RECOVERY_OUTER_COMMITS {
             bail!(BudgetExhausted(
@@ -1598,9 +1612,8 @@ impl<S: Storage> EncryptedRepository<S> {
                 .any(|commit| commit.head_id.as_deref() == Some(floor_id))
         {
             report.blocked_reason = Some(format!(
-                "carrier history does not contain the pinned floor manifest {floor_id}; refusing discontinuous recovery"
+                "discovery incomplete: carrier history does not contain the pinned floor manifest {floor_id}"
             ));
-            report.classification = RecoveryClass::Discontinuous;
             return Ok(report);
         }
 
@@ -1673,7 +1686,7 @@ impl<S: Storage> EncryptedRepository<S> {
             report.reason =
                 "authenticated floor chain does not contain the checkout's bound head".to_owned();
             report.blocked_reason = Some(
-                "the checkout's bound head is discontinuous with the authenticated floor chain; recovery candidates are hidden"
+                "the checkout's bound head is discontinuous with the authenticated floor chain; candidate listing is suppressed"
                     .to_owned(),
             );
             return Ok(report);
@@ -1692,74 +1705,85 @@ impl<S: Storage> EncryptedRepository<S> {
         let mut replay_ids = BTreeSet::new();
         let mut seen_head_ids = HashSet::new();
         let mut descendants: Vec<(RecoveryCandidate, Vec<OpenedState>)> = Vec::new();
+        let mut forks = Vec::new();
+        let mut candidate_heads = Vec::new();
         if carrier_history {
-            let mut unique_heads = Vec::new();
             for commit in &history.commits {
                 if let Some(head) = &commit.head_id {
                     if seen_head_ids.insert(head.clone()) {
-                        unique_heads.push((head, commit));
+                        candidate_heads.push((head.clone(), Some(commit.commit_id.clone())));
                     } else {
                         replay_ids.insert(head.clone());
                     }
                 }
             }
-            if unique_heads.len() > MAX_RECOVERY_CANDIDATES {
-                bail!(BudgetExhausted(
-                    "recovery candidate budget exhausted".to_owned()
-                ))
+        } else {
+            for head in history.manifests.keys() {
+                if seen_head_ids.insert(head.clone()) {
+                    candidate_heads.push((head.clone(), None));
+                }
             }
-            for (candidate_id, commit) in unique_heads {
-                if candidate_id == floor_id {
-                    continue;
+        }
+        if candidate_heads.len() > MAX_RECOVERY_CANDIDATES {
+            bail!(BudgetExhausted(
+                "recovery candidate budget exhausted".to_owned()
+            ))
+        }
+        for (candidate_id, outer_commit) in candidate_heads {
+            if candidate_id == floor_id {
+                continue;
+            }
+            if floor_chain.iter().any(|entry| entry.id == candidate_id) {
+                replay_ids.insert(candidate_id);
+                continue;
+            }
+            let candidate_chain = match self.chain_from(
+                &candidate_id,
+                &mut |id, budget| read_history_material(id, budget),
+                &mut budget,
+            ) {
+                Ok(chain) => chain,
+                Err(error) if error.is::<BudgetExhausted>() => {
+                    return Err(error).context("bounded recovery discovery failed");
                 }
-                // Membership needs no key: a device added after genesis cannot
-                // open the heads that predate it, but they are in its floor chain.
-                if floor_chain.iter().any(|entry| entry.id == *candidate_id) {
-                    replay_ids.insert(candidate_id.clone());
-                    continue;
-                }
-                let candidate_chain = match self.chain_from(
-                    candidate_id,
-                    &mut |id, budget| read_history_material(id, budget),
-                    &mut budget,
-                ) {
-                    Ok(chain) => chain,
-                    Err(error) if error.is::<BudgetExhausted>() => {
-                        return Err(error).context("bounded recovery discovery failed");
+                Err(error) => match classify_recovery_error(&error).0 {
+                    RecoveryClass::Invalid => continue,
+                    class => {
+                        let history_kind = if carrier_history {
+                            "historical carrier head"
+                        } else {
+                            "historical directory head"
+                        };
+                        report.blocked_reason = Some(format!(
+                            "{history_kind} {candidate_id} is {}: {error:#}",
+                            class.name()
+                        ));
+                        return Ok(report);
                     }
-                    Err(error) => match classify_recovery_error(&error).0 {
-                        RecoveryClass::Invalid => continue,
-                        class => {
-                            report.blocked_reason = Some(format!(
-                                "historical carrier head {candidate_id} is {}: {error:#}",
-                                class.name()
-                            ));
-                            return Ok(report);
-                        }
-                    },
-                };
-                let candidate = candidate_chain
-                    .first()
-                    .context("validated candidate chain is empty")?;
-                let floor_position = candidate_chain.iter().position(|entry| {
-                    entry.id == floor_id && entry.manifest.generation == floor_generation
-                });
-                if floor_position.is_none() {
-                    report.blocked_reason = Some(format!(
-                        "authenticated historical head {candidate_id} does not descend from the pinned floor"
-                    ));
-                    return Ok(report);
+                },
+            };
+            let candidate = candidate_chain
+                .first()
+                .context("validated candidate chain is empty")?;
+            let recovery_candidate = RecoveryCandidate {
+                manifest_id: candidate.id.clone(),
+                generation: candidate.manifest.generation,
+                outer_commit,
+                verified_signer: candidate.verified_signer.clone(),
+            };
+            let floor_position = candidate_chain.iter().position(|entry| {
+                entry.id == floor_id && entry.manifest.generation == floor_generation
+            });
+            if floor_position.is_none() {
+                if candidate.manifest.repository_root == pinned.repository_root {
+                    report.conflict = true;
+                    forks.push(recovery_candidate);
                 }
-                descendants.push((
-                    RecoveryCandidate {
-                        manifest_id: candidate.id.clone(),
-                        generation: candidate.manifest.generation,
-                        outer_commit: Some(commit.commit_id.clone()),
-                        verified_signer: candidate.verified_signer.clone(),
-                    },
-                    candidate_chain,
-                ));
+                continue;
             }
+            descendants.push((recovery_candidate, candidate_chain));
+        }
+        if !descendants.is_empty() {
             for (index, (left, left_chain)) in descendants.iter().enumerate() {
                 for (right, right_chain) in descendants.iter().skip(index + 1) {
                     let left_is_ancestor =
@@ -1774,12 +1798,13 @@ impl<S: Storage> EncryptedRepository<S> {
         }
         if report.conflict {
             report.blocked_reason = Some(
-                "authenticated descendants conflict; refusing to choose between forks".to_owned(),
+                "authenticated history conflicts; refusing to choose between forks".to_owned(),
             );
             report.candidates.push(floor_candidate);
             report
                 .candidates
                 .extend(descendants.into_iter().map(|(candidate, _)| candidate));
+            report.candidates.extend(forks);
             report.replays = replay_ids.into_iter().collect();
             return Ok(report);
         }
@@ -1792,6 +1817,13 @@ impl<S: Storage> EncryptedRepository<S> {
             .map(|(candidate, _)| candidate.clone())
             .collect();
         report.replays = replay_ids.into_iter().collect();
+        if report.classification == RecoveryClass::Discontinuous && report.blocked_reason.is_none()
+        {
+            report.blocked_reason = Some(
+                "recover is report-only; selecting a candidate to replace storage is forbidden"
+                    .to_owned(),
+            );
+        }
         Ok(report)
     }
 
