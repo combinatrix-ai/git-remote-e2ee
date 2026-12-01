@@ -1588,7 +1588,6 @@ impl GitStorage {
         }
         let mut cache_tip = new_commit.clone();
         if !push.status.success() {
-            let push_error = anyhow::anyhow!("git push carrier branch failed ({})", push.status);
             let latest = cache
                 .refresh(&self.remote, &self.branch, self.trusted_local)
                 .map_err(|error| {
@@ -1598,22 +1597,24 @@ impl GitStorage {
                     )))
                 })?;
             let Some(latest_commit) = latest.as_deref() else {
-                return Err(HeadPublicationFailure::Unknown(push_error.context(
-                    "fetched carrier has no branch head to confirm the failed push",
+                return Err(HeadPublicationFailure::Unknown(anyhow::anyhow!(
+                    "git push carrier branch failed ({}); fetched carrier has no branch head to confirm candidate manifest {next}",
+                    push.status
                 )));
             };
-            let confirms_candidate =
-                carrier_head_confirms_publication(&cache.path, latest_commit, next).map_err(
-                    |error| {
-                        HeadPublicationFailure::Unknown(error.context(format!(
-                    "reading fetched carrier HEAD while confirming candidate manifest {next}"
-                )))
-                    },
-                )?;
-            if !confirms_candidate {
-                return Err(HeadPublicationFailure::Unknown(push_error.context(
-                    format!("fetched carrier HEAD did not confirm candidate manifest {next}"),
-                )));
+            let observed_head = read_carrier_head_at(&cache.path, latest_commit, &self.location)
+                .map_err(|error| {
+                    HeadPublicationFailure::Unknown(error.context(format!(
+                        "reading fetched carrier HEAD while confirming candidate manifest {next}"
+                    )))
+                })?;
+            if observed_head.as_deref() != Some(next) {
+                return Err(classify_failed_carrier_push(
+                    &push,
+                    expected.as_deref(),
+                    next,
+                    observed_head,
+                ));
             }
             cache_tip = latest_commit.to_owned();
         }
@@ -2461,43 +2462,116 @@ fn cache_git_output(cache: &Path, args: &[&str]) -> Result<std::process::Output>
         .output()?)
 }
 
-fn read_carrier_head_at(cache: &Path, commit: &str) -> Result<Option<String>> {
-    let reference = format!("{commit}:HEAD");
-    let mut child = GitRepository::owned_git_dir(cache)
-        .git()
-        .args(["show", &reference])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut bytes = Vec::new();
-    let mut stdout = child.stdout.take().context("open fetched carrier HEAD")?;
-    let read_result = (&mut stdout)
-        .take(MAX_HEAD_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("read fetched carrier HEAD");
-    drop(stdout);
-    if let Err(error) = read_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+fn read_carrier_file_at(cache: &Path, commit: &str, name: &str, max_bytes: u64) -> Result<Bounded> {
+    let listing = cache_git_output(cache, &["ls-tree", "-z", commit, "--", name])?;
+    ensure_git_success(&listing, "list fetched carrier root files")?;
+    if listing.stdout.is_empty() {
+        return Ok(Bounded::Absent);
     }
-    if bytes.len() as u64 > MAX_HEAD_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!("fetched carrier HEAD exceeds {MAX_HEAD_BYTES} bytes")
+    let entry = listing
+        .stdout
+        .strip_suffix(&[0])
+        .context("fetched carrier root file entry is not terminated")?;
+    let separator = entry
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .context("fetched carrier root file entry is malformed")?;
+    let (metadata, listed_name) = (&entry[..separator], &entry[separator + 1..]);
+    if listed_name != name.as_bytes() {
+        return Ok(Bounded::Absent);
     }
-    if !child.wait()?.success() {
-        return Ok(None);
+    let mut fields = metadata.split(|byte| byte.is_ascii_whitespace());
+    let mode = fields.next().context("carrier file mode is missing")?;
+    let kind = fields.next().context("carrier file type is missing")?;
+    let object_id = fields.next().context("carrier file object ID is missing")?;
+    if fields.next().is_some() {
+        bail!("fetched carrier root file entry has extra fields")
     }
-    Ok(StoredHead::Bytes(bytes).head_id())
+    if kind != b"blob" || !matches!(mode, b"100644" | b"100755") {
+        return Ok(Bounded::NotRegular);
+    }
+    let object_id =
+        std::str::from_utf8(object_id).context("carrier file object ID is not UTF-8")?;
+    let size = cache_git_output(cache, &["cat-file", "-s", object_id])?;
+    ensure_git_success(&size, "read fetched carrier root file size")?;
+    let size = std::str::from_utf8(&size.stdout)?
+        .trim()
+        .parse::<u64>()
+        .context("fetched carrier root file size is invalid")?;
+    if size > max_bytes {
+        return Ok(Bounded::Oversized);
+    }
+    let content = cache_git_output(cache, &["cat-file", "blob", object_id])?;
+    ensure_git_success(&content, "read fetched carrier root file")?;
+    if content.stdout.len() as u64 != size {
+        bail!("fetched carrier root file size changed while reading")
+    }
+    Ok(Bounded::Within(content.stdout))
 }
 
+fn check_carrier_format_at(cache: &Path, commit: &str, location: &str) -> Result<()> {
+    let format = match read_carrier_file_at(cache, commit, "FORMAT", MAX_STORAGE_FORMAT_BYTES)? {
+        Bounded::Absent => None,
+        Bounded::Within(bytes) => Some(bytes),
+        Bounded::Oversized => bail!("carrier FORMAT is not a small regular file"),
+        Bounded::NotRegular => bail!("carrier FORMAT is not a small regular file"),
+    };
+    let head = read_carrier_file_at(cache, commit, "HEAD", MAX_HEAD_BYTES)?;
+    check_storage_format(
+        location,
+        format.as_deref(),
+        !matches!(head, Bounded::Absent),
+    )
+}
+
+fn read_carrier_head_at(cache: &Path, commit: &str, location: &str) -> Result<Option<String>> {
+    check_carrier_format_at(cache, commit, location)?;
+    StoredHead::from_bounded(read_carrier_file_at(cache, commit, "HEAD", MAX_HEAD_BYTES)?)
+        .map(|head| head.parse())
+        .transpose()
+}
+
+#[cfg(test)]
 fn carrier_head_confirms_publication(
     cache: &Path,
     carrier_commit: &str,
     candidate_manifest: &str,
 ) -> Result<bool> {
-    Ok(read_carrier_head_at(cache, carrier_commit)?.as_deref() == Some(candidate_manifest))
+    Ok(
+        read_carrier_head_at(cache, carrier_commit, "carrier")?.as_deref()
+            == Some(candidate_manifest),
+    )
+}
+
+fn classify_failed_carrier_push(
+    push: &std::process::Output,
+    expected: Option<&str>,
+    candidate: &str,
+    observed_head: Option<String>,
+) -> HeadPublicationFailure {
+    let push_error = anyhow::anyhow!("git push carrier branch failed ({})", push.status);
+    if is_explicit_non_fast_forward(push)
+        && observed_head
+            .as_deref()
+            .is_some_and(|actual| actual != candidate && expected != Some(actual))
+    {
+        return HeadPublicationFailure::Rejected(
+            CasConflict {
+                expected: expected.map(ToOwned::to_owned),
+                actual: observed_head,
+            }
+            .into(),
+        );
+    }
+    HeadPublicationFailure::Unknown(push_error.context(format!(
+        "fetched carrier HEAD did not confirm candidate manifest {candidate}"
+    )))
+}
+
+fn is_explicit_non_fast_forward(push: &std::process::Output) -> bool {
+    let mut output = String::from_utf8_lossy(&push.stdout).to_ascii_lowercase();
+    output.push_str(&String::from_utf8_lossy(&push.stderr).to_ascii_lowercase());
+    output.contains("non-fast-forward") || output.contains("fetch first")
 }
 
 fn cache_transport_output(
@@ -2680,7 +2754,8 @@ mod tests {
         let old_manifest = object_id(b"old authenticated manifest");
         let candidate_manifest = object_id(b"candidate authenticated manifest");
         fs::write(worktree.join("HEAD"), format!("{old_manifest}\n")).unwrap();
-        run_test_git(&worktree, &["add", "HEAD"]);
+        fs::write(worktree.join("FORMAT"), STORAGE_FORMAT).unwrap();
+        run_test_git(&worktree, &["add", "HEAD", "FORMAT"]);
         run_test_git(&worktree, &["commit", "-q", "-m", "base"]);
         fs::write(worktree.join("HEAD"), format!("{candidate_manifest}\n")).unwrap();
         run_test_git(&worktree, &["commit", "-qam", "candidate publication"]);
@@ -2721,6 +2796,147 @@ mod tests {
             !carrier_head_confirms_publication(&carrier, &latest_commit, &candidate_manifest)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn carrier_confirmation_requires_a_supported_format_in_fetched_state() {
+        for format in [None, Some(b"git-remote-e2ee storage 99\n".as_slice())] {
+            let directory = tempfile::tempdir().unwrap();
+            let worktree = directory.path().join("worktree");
+            let carrier = directory.path().join("carrier.git");
+            fs::create_dir(&worktree).unwrap();
+            run_test_git(&worktree, &["init", "-q", "-b", "main"]);
+            run_test_git(&worktree, &["config", "user.name", "Publication Test"]);
+            run_test_git(
+                &worktree,
+                &["config", "user.email", "publication@example.invalid"],
+            );
+            let candidate_manifest = object_id(b"candidate manifest");
+            fs::write(worktree.join("HEAD"), format!("{candidate_manifest}\n")).unwrap();
+            if let Some(format) = format {
+                fs::write(worktree.join("FORMAT"), format).unwrap();
+                run_test_git(&worktree, &["add", "HEAD", "FORMAT"]);
+            } else {
+                run_test_git(&worktree, &["add", "HEAD"]);
+            }
+            run_test_git(&worktree, &["commit", "-q", "-m", "carrier"]);
+            let commit = run_test_git(&worktree, &["rev-parse", "HEAD"]);
+            let clone = std::process::Command::new("git")
+                .args(["clone", "--bare"])
+                .arg(&worktree)
+                .arg(&carrier)
+                .output()
+                .unwrap();
+            assert!(
+                clone.status.success(),
+                "git clone --bare: {}",
+                String::from_utf8_lossy(&clone.stderr)
+            );
+
+            let result = carrier_head_confirms_publication(&carrier, &commit, &candidate_manifest);
+            assert!(result.is_err(), "unsupported carrier FORMAT confirmed HEAD");
+        }
+    }
+
+    #[test]
+    fn non_fast_forward_with_someone_elses_manifest_is_a_cas_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let carrier = directory.path().join("carrier.git");
+        let base = directory.path().join("base");
+        let stale = directory.path().join("stale");
+        let winner = directory.path().join("winner");
+        std::fs::create_dir(&base).unwrap();
+        run_test_git(
+            directory.path(),
+            &["init", "--bare", "--quiet", carrier.to_str().unwrap()],
+        );
+        run_test_git(&base, &["init", "--quiet", "-b", "main"]);
+        run_test_git(&base, &["config", "user.name", "Publication Test"]);
+        run_test_git(
+            &base,
+            &["config", "user.email", "publication@example.invalid"],
+        );
+        let expected = object_id(b"expected encrypted HEAD");
+        let other = object_id(b"other encrypted HEAD");
+        let candidate = object_id(b"candidate encrypted HEAD");
+        fs::write(base.join("FORMAT"), STORAGE_FORMAT).unwrap();
+        fs::write(base.join("HEAD"), format!("{expected}\n")).unwrap();
+        run_test_git(&base, &["add", "FORMAT", "HEAD"]);
+        run_test_git(&base, &["commit", "--quiet", "-m", "base"]);
+        run_test_git(
+            &base,
+            &["remote", "add", "origin", carrier.to_str().unwrap()],
+        );
+        run_test_git(&base, &["push", "--quiet", "origin", "main"]);
+        run_test_git(
+            directory.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                "main",
+                carrier.to_str().unwrap(),
+                stale.to_str().unwrap(),
+            ],
+        );
+        run_test_git(
+            directory.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                "main",
+                carrier.to_str().unwrap(),
+                winner.to_str().unwrap(),
+            ],
+        );
+        for worktree in [&stale, &winner] {
+            run_test_git(worktree, &["config", "user.name", "Publication Test"]);
+            run_test_git(
+                worktree,
+                &["config", "user.email", "publication@example.invalid"],
+            );
+        }
+        fs::write(winner.join("HEAD"), format!("{other}\n")).unwrap();
+        run_test_git(
+            &winner,
+            &["commit", "--quiet", "-am", "another publication"],
+        );
+        run_test_git(&winner, &["push", "--quiet", "origin", "main"]);
+        fs::write(stale.join("HEAD"), format!("{candidate}\n")).unwrap();
+        run_test_git(&stale, &["commit", "--quiet", "-am", "stale publication"]);
+        let rejected_push = GitRepository::owned_work_tree(&stale)
+            .git()
+            .args(["push", "origin", "main"])
+            .output()
+            .unwrap();
+        assert!(!rejected_push.status.success());
+        let actual = run_test_git(
+            directory.path(),
+            &[
+                "--git-dir",
+                carrier.to_str().unwrap(),
+                "show",
+                "refs/heads/main:HEAD",
+            ],
+        );
+        assert_eq!(actual, other);
+
+        match classify_failed_carrier_push(
+            &rejected_push,
+            Some(&expected),
+            &candidate,
+            Some(actual),
+        ) {
+            HeadPublicationFailure::Rejected(error) => {
+                let conflict = error.downcast_ref::<CasConflict>().unwrap();
+                assert_eq!(conflict.expected.as_deref(), Some(expected.as_str()));
+                assert_eq!(conflict.actual.as_deref(), Some(other.as_str()));
+            }
+            HeadPublicationFailure::Unknown(error) => {
+                panic!("non-fast-forward rejection became unknown: {error:#}")
+            }
+        }
     }
 
     fn run_test_git(repository: &Path, args: &[&str]) -> String {
