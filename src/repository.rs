@@ -285,22 +285,24 @@ pub struct PushOutcome {
 struct RecoveryBudget {
     crypto_operations: u64,
     bytes_read: u64,
+    byte_limit: u64,
     full_check: bool,
 }
 
 impl RecoveryBudget {
-    fn bounded() -> Self {
+    fn bounded(byte_limit: u64) -> Self {
         Self {
             crypto_operations: 0,
             bytes_read: 0,
+            byte_limit,
             full_check: false,
         }
     }
 
-    fn full_check() -> Self {
+    fn full_check(byte_limit: u64) -> Self {
         Self {
             full_check: true,
-            ..Self::bounded()
+            ..Self::bounded(byte_limit)
         }
     }
 
@@ -309,10 +311,8 @@ impl RecoveryBudget {
             .bytes_read
             .checked_add(byte_count)
             .context("manifest chain byte budget overflow")?;
-        if !self.full_check && self.bytes_read > MAX_RECOVERY_BYTES {
-            bail!(BudgetExhausted(
-                "manifest chain byte budget exhausted".to_owned()
-            ))
+        if !self.full_check && self.bytes_read > self.byte_limit {
+            bail!(BudgetExhausted::manifest_chain_bytes())
         }
         Ok(())
     }
@@ -339,16 +339,28 @@ pub struct EncryptedRepository<S> {
     storage: S,
     key: KeyFile,
     state_dir: PathBuf,
+    recovery_byte_budget: u64,
 }
 
 impl<S: Storage> EncryptedRepository<S> {
     /// `state_dir` holds this machine's continuity floors, one per repository
     /// root; binaries pass `continuity::default_state_dir()`.
     pub fn new(storage: S, key: KeyFile, state_dir: impl Into<PathBuf>) -> Self {
+        Self::new_with_recovery_byte_budget(storage, key, state_dir, MAX_RECOVERY_BYTES)
+    }
+
+    #[doc(hidden)]
+    pub fn new_with_recovery_byte_budget(
+        storage: S,
+        key: KeyFile,
+        state_dir: impl Into<PathBuf>,
+        recovery_byte_budget: u64,
+    ) -> Self {
         Self {
             storage,
             key,
             state_dir: state_dir.into(),
+            recovery_byte_budget: recovery_byte_budget.min(MAX_RECOVERY_BYTES),
         }
     }
 
@@ -1179,7 +1191,7 @@ impl<S: Storage> EncryptedRepository<S> {
         let oldest = chain.last().context("manifest chain is empty")?;
         let mut manifest = oldest.manifest.clone();
         let mut generation_key = oldest.generation_key.clone();
-        let mut budget = RecoveryBudget::full_check();
+        let mut budget = RecoveryBudget::full_check(self.recovery_byte_budget);
         while let Some(previous_id) = manifest.previous.clone() {
             if !needed(manifest.generation - 1) {
                 break;
@@ -1385,7 +1397,7 @@ impl<S: Storage> EncryptedRepository<S> {
             }
         };
         report.head_id = observation.head_id.clone();
-        let mut budget = RecoveryBudget::bounded();
+        let mut budget = RecoveryBudget::bounded(self.recovery_byte_budget);
         let current_chain = match observation.head_id.as_deref() {
             Some(head) => self.chain_from(
                 head,
@@ -1547,7 +1559,7 @@ impl<S: Storage> EncryptedRepository<S> {
         let floor_generation = pinned.generation;
         let history = self.storage.recovery_history(
             MAX_RECOVERY_OUTER_COMMITS,
-            MAX_RECOVERY_MANIFEST_BYTES.min(MAX_RECOVERY_BYTES - budget.bytes_read),
+            MAX_RECOVERY_MANIFEST_BYTES.min(budget.byte_limit.saturating_sub(budget.bytes_read)),
             MAX_RECOVERY_CANDIDATES,
         )?;
         let carrier_history = history.is_some();
@@ -1798,7 +1810,7 @@ impl<S: Storage> EncryptedRepository<S> {
     }
 
     fn current_chain(&self) -> Result<Vec<OpenedState>> {
-        self.current_chain_with_budget(RecoveryBudget::bounded())
+        self.current_chain_with_budget(RecoveryBudget::bounded(self.recovery_byte_budget))
     }
 
     fn current_chain_from_floor(
@@ -1829,7 +1841,7 @@ impl<S: Storage> EncryptedRepository<S> {
             .storage
             .read_head()?
             .context("encrypted repository is not initialized")?;
-        let mut budget = RecoveryBudget::bounded();
+        let mut budget = RecoveryBudget::bounded(self.recovery_byte_budget);
         self.chain_from_anchor(
             &head,
             &mut |id, budget| self.read_manifest_material(id, budget),
@@ -1839,7 +1851,7 @@ impl<S: Storage> EncryptedRepository<S> {
     }
 
     fn current_chain_full(&self) -> Result<Vec<OpenedState>> {
-        self.current_chain_with_budget(RecoveryBudget::full_check())
+        self.current_chain_with_budget(RecoveryBudget::full_check(self.recovery_byte_budget))
     }
 
     fn current_chain_with_budget(&self, mut budget: RecoveryBudget) -> Result<Vec<OpenedState>> {
@@ -2041,7 +2053,7 @@ impl<S: Storage> EncryptedRepository<S> {
             let limit = if budget.full_check {
                 buffer.len()
             } else {
-                let remaining = MAX_RECOVERY_BYTES.saturating_sub(budget.bytes_read);
+                let remaining = budget.byte_limit.saturating_sub(budget.bytes_read);
                 buffer.len().min(remaining.saturating_add(1) as usize)
             };
             let read = reader.read(&mut buffer[..limit])?;
@@ -2465,6 +2477,7 @@ mod tests {
         let mut budget = RecoveryBudget {
             crypto_operations: 0,
             bytes_read: 0,
+            byte_limit: MAX_RECOVERY_BYTES,
             full_check: false,
         };
         let id = "0".repeat(64);
@@ -2483,11 +2496,11 @@ mod tests {
 
     #[test]
     fn explicit_full_check_counts_work_without_enforcing_normal_cumulative_limits() {
-        let mut bounded = RecoveryBudget::bounded();
+        let mut bounded = RecoveryBudget::bounded(MAX_RECOVERY_BYTES);
         bounded.bytes_read = MAX_RECOVERY_BYTES;
         assert!(bounded.charge_bytes(1).unwrap_err().is::<BudgetExhausted>());
 
-        let mut full = RecoveryBudget::full_check();
+        let mut full = RecoveryBudget::full_check(MAX_RECOVERY_BYTES);
         full.bytes_read = MAX_RECOVERY_BYTES;
         full.charge_bytes(1).unwrap();
         assert_eq!(full.bytes_read, MAX_RECOVERY_BYTES + 1);
@@ -2506,6 +2519,7 @@ mod tests {
         let mut budget = RecoveryBudget {
             crypto_operations: 0,
             bytes_read: 0,
+            byte_limit: MAX_RECOVERY_BYTES,
             full_check: false,
         };
         let error = repository
@@ -2528,6 +2542,7 @@ mod tests {
         let mut budget = RecoveryBudget {
             crypto_operations: 0,
             bytes_read: MAX_RECOVERY_BYTES - 3,
+            byte_limit: MAX_RECOVERY_BYTES,
             full_check: false,
         };
         let error = repository

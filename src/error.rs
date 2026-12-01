@@ -43,6 +43,12 @@ pub struct ForeignRepository;
 #[error("{0}")]
 pub struct BudgetExhausted(pub String);
 
+impl BudgetExhausted {
+    pub(crate) fn manifest_chain_bytes() -> Self {
+        Self("manifest chain byte budget exhausted; run git-e2ee bootstrap <target> --force-full-check to verify the full chain explicitly".to_owned())
+    }
+}
+
 /// Authenticated content is proven bad: it fails decryption, a signature,
 /// a key commitment, or a content ID, or it is malformed or semantically
 /// invalid. Recovery classifies a head as invalid only through this type;
