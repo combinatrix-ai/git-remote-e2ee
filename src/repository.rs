@@ -133,6 +133,7 @@ pub struct RecoveryReport {
     pub conflict: bool,
     pub freshness_unverified: bool,
     pub blocked_reason: Option<String>,
+    pub floor_not_advanced: Option<String>,
 }
 
 impl RecoveryReport {
@@ -155,6 +156,7 @@ impl RecoveryReport {
             candidate.verified_signer = safe_diagnostic(&candidate.verified_signer);
         }
         self.blocked_reason = self.blocked_reason.map(|text| safe_diagnostic(&text));
+        self.floor_not_advanced = self.floor_not_advanced.map(|text| safe_diagnostic(&text));
         self
     }
 }
@@ -1813,6 +1815,7 @@ impl<S: Storage> EncryptedRepository<S> {
             conflict: false,
             freshness_unverified: local_floor.is_none(),
             blocked_reason: None,
+            floor_not_advanced: None,
         };
         let mut authenticated_same_root_discontinuity = false;
         let observation = match self.storage.observe_head() {
@@ -1858,26 +1861,44 @@ impl<S: Storage> EncryptedRepository<S> {
                                 self.validate_checkout_binding(&chain, binding)?;
                             }
                             let head = chain.first().context("manifest chain is empty")?;
-                            self.storage
-                                .sync_head_parent_before_floor_advance(&head.id)?;
-                            floor_guard.upgrade()?;
-                            floor_guard.advance(ContinuityFloor::at(
-                                &head.id,
-                                &head.manifest,
-                                head.policy.to_bytes()?,
-                            ))?;
-                            let accepted_floor = floor_guard
-                                .read()?
-                                .context("recovery did not retain its continuity floor")?;
-                            checkout_progress.binding = Some(CheckoutBinding {
-                                floor_id: accepted_floor.floor_id,
-                                head_id: head.id.clone(),
-                                generation: head.manifest.generation,
-                                policy_generation: head.manifest.policy_generation,
-                            });
-                            checkout.write(checkout_progress.clone())?;
-                            report.floor_id = Some(head.id.clone());
-                            report.floor_generation = Some(head.manifest.generation);
+                            // A head the floor already pins needs no new durability
+                            // proof, and a read-only share cannot be synced; neither
+                            // may stop recover from returning its diagnosis.
+                            let already_pinned = local_floor
+                                .as_ref()
+                                .is_some_and(|floor| floor.head_id == head.id);
+                            let durable = if already_pinned {
+                                Ok(())
+                            } else {
+                                self.storage.sync_head_parent_before_floor_advance(&head.id)
+                            };
+                            let floor_note = match durable {
+                                Ok(()) => {
+                                    floor_guard.upgrade()?;
+                                    floor_guard.advance(ContinuityFloor::at(
+                                        &head.id,
+                                        &head.manifest,
+                                        head.policy.to_bytes()?,
+                                    ))?;
+                                    let accepted_floor = floor_guard
+                                        .read()?
+                                        .context("recovery did not retain its continuity floor")?;
+                                    checkout_progress.binding = Some(CheckoutBinding {
+                                        floor_id: accepted_floor.floor_id,
+                                        head_id: head.id.clone(),
+                                        generation: head.manifest.generation,
+                                        policy_generation: head.manifest.policy_generation,
+                                    });
+                                    checkout.write(checkout_progress.clone())?;
+                                    report.floor_id = Some(head.id.clone());
+                                    report.floor_generation = Some(head.manifest.generation);
+                                    None
+                                }
+                                Err(error) => Some(format!(
+                                    "the storage directory could not be synced: {error:#}"
+                                )),
+                            };
+                            report.floor_not_advanced = floor_note;
                             match self.check_chain_ciphertext_presence(&chain) {
                                 Ok(()) => {
                                     report.classification = RecoveryClass::Valid;
@@ -3068,6 +3089,7 @@ mod tests {
             conflict: false,
             freshness_unverified: false,
             blocked_reason: None,
+            floor_not_advanced: None,
         }
         .sanitized();
         assert_eq!(report.reason, "bad\\n\\u{1b}]52;c;payload\\u{7}");

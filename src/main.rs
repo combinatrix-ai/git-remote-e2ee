@@ -649,6 +649,9 @@ fn format_recovery_report(report: &RecoveryReport) -> String {
             "continuity floor: unavailable; freshness and fork identity are unverified".to_owned(),
         );
     }
+    if let Some(reason) = &report.floor_not_advanced {
+        lines.push(format!("continuity floor not advanced: {reason}"));
+    }
     for candidate in &report.candidates {
         let outer = candidate
             .outer_commit
@@ -727,6 +730,7 @@ mod tests {
             conflict: false,
             freshness_unverified: true,
             blocked_reason: None,
+            floor_not_advanced: None,
         };
         let output = format_recovery_report(&report);
         assert!(output.contains("claimed signer (signature not verified): device-id"));

@@ -1545,3 +1545,106 @@ fn expected_verification_finds_an_ancestor_older_than_the_floor() {
     let result: ExpectedVerifyResult = load_result(temporary.path());
     assert_eq!(result.outcome, "success", "{}", result.outcome);
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoverSyncResult {
+    classification: String,
+    floor_not_advanced: Option<String>,
+    floor_before: String,
+    floor_after: String,
+    pinned_classification: String,
+    pinned_floor_not_advanced: Option<String>,
+}
+
+fn run_recover_without_directory_sync_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let storage_path = root.join("directory-storage");
+    let state_home = root.join("state");
+    let owner = KeyFile::generate();
+    let repository_root = owner.repository_root.clone();
+    let storage = FilesystemStorage::new(&storage_path);
+    let writer = EncryptedRepository::new(storage.clone(), owner.clone(), state_home.join("owner"));
+    writer.initialize("owner").unwrap();
+    let checkout = root.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q", "-b", "main"]);
+    let checkout = git_remote_e2ee::gitcmd::GitRepository::open(&checkout).unwrap();
+
+    let reader_state = state_home.join("reader");
+    let reader_floor = reader_state.join(&repository_root).join("continuity.json");
+    fs::create_dir_all(reader_floor.parent().unwrap()).unwrap();
+    fs::copy(
+        state_home
+            .join("owner")
+            .join(&repository_root)
+            .join("continuity.json"),
+        &reader_floor,
+    )
+    .unwrap();
+    let reader = EncryptedRepository::new(storage.clone(), owner.clone(), &reader_state);
+    let pinned = reader.recover(&checkout).unwrap();
+    let floor_head = |path: &Path| -> String {
+        let floor: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        floor["head_id"].as_str().unwrap().to_owned()
+    };
+    let floor_before = floor_head(&reader_floor);
+
+    writer
+        .add_device(
+            KeyFile::generate_for_repository(repository_root)
+                .unwrap()
+                .public_device()
+                .unwrap(),
+            "reader",
+            DeviceRoles::reader(),
+        )
+        .unwrap();
+    let report = reader.recover(&checkout).unwrap();
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&RecoverSyncResult {
+            classification: report.classification.name().to_owned(),
+            floor_not_advanced: report.floor_not_advanced,
+            floor_before,
+            floor_after: floor_head(&reader_floor),
+            pinned_classification: pinned.classification.name().to_owned(),
+            pinned_floor_not_advanced: pinned.floor_not_advanced,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn recover_still_diagnoses_when_the_storage_directory_cannot_be_synced() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_recover_without_directory_sync_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "recover_still_diagnoses_when_the_storage_directory_cannot_be_synced",
+        temporary.path(),
+        Some("directory-floor-sync"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: RecoverSyncResult = load_result(temporary.path());
+    assert_eq!(result.classification, "valid");
+    assert!(
+        result
+            .floor_not_advanced
+            .as_deref()
+            .is_some_and(|reason| reason.contains("could not be synced")),
+        "{:?}",
+        result.floor_not_advanced
+    );
+    assert_eq!(result.floor_after, result.floor_before);
+    assert_eq!(result.pinned_classification, "valid");
+    assert_eq!(result.pinned_floor_not_advanced, None);
+}
