@@ -855,12 +855,7 @@ fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
     let result: RevokeResult = load_result(temporary.path());
     assert_ne!(result.exit_code, Some(0));
     assert!(
-        result.stderr.contains("stop automatic sync")
-            && result.stderr.contains(&format!(
-                "git-e2ee verify private --expect {} --key {}",
-                result.after,
-                temporary.path().join("repository.key.json").display()
-            )),
+        result.stderr.contains("continuity floor not saved"),
         "{}",
         result.stderr
     );
@@ -899,7 +894,7 @@ fn revoke_with_unsaved_floor_exits_nonzero_with_manifest_id() {
 }
 
 #[test]
-fn revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery() {
+fn revoke_with_unknown_publication_prints_placeholder_recovery() {
     if let Some(mode) = env::var_os(WORKER_ENV) {
         if mode == "prepare" {
             prepare_revoke_fixture(Path::new(&env::var_os(ROOT_ENV).unwrap()));
@@ -911,7 +906,7 @@ fn revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery() {
 
     let temporary = tempfile::tempdir().unwrap();
     let prepare = child_test_mode(
-        "revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery",
+        "revoke_with_unknown_publication_prints_placeholder_recovery",
         temporary.path(),
         None,
         "prepare",
@@ -922,9 +917,8 @@ fn revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery() {
         String::from_utf8_lossy(&prepare.stdout),
         String::from_utf8_lossy(&prepare.stderr)
     );
-    let setup = read_revoke_fixture(temporary.path());
     let output = child_test(
-        "revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery",
+        "revoke_with_unknown_publication_prints_placeholder_recovery",
         temporary.path(),
         Some("carrier-confirmation"),
     );
@@ -940,11 +934,9 @@ fn revoke_with_unknown_publication_stops_sync_and_prints_runnable_recovery() {
     assert!(
         result.stderr.contains("publication outcome unknown")
             && result.stderr.contains("stop automatic sync")
-            && result.stderr.contains("before any push")
             && result.stderr.contains(&format!(
-                "git-e2ee verify private --expect {} --key {}",
-                result.after,
-                setup.key_path.display()
+                "run: git-e2ee verify <target> --expect {}\nuse the same target you used for this command and the key of a device that is still an active reader",
+                result.after
             )),
         "{}",
         result.stderr
@@ -995,10 +987,7 @@ fn public_revoke_api_unknown_error_gives_safe_recovery_guidance() {
     assert_ne!(result.before, result.after);
     assert!(
         result.error.contains("publication outcome unknown")
-            && result.error.contains("stop automatic sync")
-            && result.error.contains("git-e2ee verify <target> --expect")
-            && result.error.contains("same target and --key <path>")
-            && result.error.contains("before any push"),
+            && result.error.contains(&result.after),
         "{}",
         result.error
     );

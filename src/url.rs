@@ -160,19 +160,6 @@ pub fn redact_carrier_address(address: &str) -> String {
     address.to_owned()
 }
 
-pub fn carrier_address_has_credentials(address: &str) -> bool {
-    if let Some(scheme) = address.find("://") {
-        let authority_start = scheme + 3;
-        let authority_end = address[authority_start..]
-            .find(['/', '?', '#'])
-            .map_or(address.len(), |offset| authority_start + offset);
-        return address[authority_start..authority_end].contains('@');
-    }
-    address
-        .find(':')
-        .is_some_and(|separator| address[..separator].contains('@'))
-}
-
 /// Removes credential-bearing parts of scheme URLs from diagnostic text.
 pub fn redact_diagnostic(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
@@ -218,7 +205,7 @@ pub fn safe_diagnostic_with_args(input: &str, args: &[&str]) -> String {
     safe_diagnostic(&safe)
 }
 
-pub(crate) fn escape_terminal_controls(input: &str) -> String {
+fn escape_terminal_controls(input: &str) -> String {
     let mut safe = String::with_capacity(input.len());
     for character in input.chars() {
         if is_control_or_invisible(character) {
@@ -246,10 +233,7 @@ pub fn is_control_or_invisible(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        StorageUrl, carrier_address_has_credentials, redact_diagnostic, safe_diagnostic,
-        safe_diagnostic_with_args,
-    };
+    use super::{StorageUrl, redact_diagnostic, safe_diagnostic, safe_diagnostic_with_args};
 
     #[test]
     fn remote_git_urls_pass_through_and_dir_prefix_selects_a_directory() {
@@ -371,16 +355,5 @@ mod tests {
         let local = StorageUrl::Directory("/tmp/unsafe\u{1b}[31m".into());
         assert_eq!(local.to_string(), "e2ee::dir:/tmp/unsafe\\u{1b}[31m");
         assert_eq!(local.to_config_string(), "e2ee::dir:/tmp/unsafe\u{1b}[31m");
-    }
-
-    #[test]
-    fn carrier_credentials_are_detected_without_redacting_public_urls() {
-        assert!(carrier_address_has_credentials(
-            "https://alice:secret@host/repo.git"
-        ));
-        assert!(carrier_address_has_credentials("ssh://git@host/repo.git"));
-        assert!(carrier_address_has_credentials("git@host:repo.git"));
-        assert!(!carrier_address_has_credentials("https://host/repo.git"));
-        assert!(!carrier_address_has_credentials("origin"));
     }
 }

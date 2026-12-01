@@ -504,8 +504,6 @@ fn run() -> Result<()> {
             key,
         } => {
             let local = GitRepository::from_environment()?;
-            let target_name = target.clone();
-            let key_argument = key.clone();
             let target = Target::resolve(&target, key, local.as_ref())?;
             let checkout = checkout_for_target(local.as_ref(), &target)?;
             let result = with_repository!(&target, |repository| match checkout {
@@ -514,19 +512,7 @@ fn run() -> Result<()> {
             });
             let (manifest, policy) = match result {
                 Ok(result) => result,
-                Err(error) => {
-                    if let Some(recovery) = error.downcast_ref::<RevocationRecoveryNeeded>() {
-                        return Err(RevocationRecoveryNeeded::for_cli(
-                            recovery.manifest_id.clone(),
-                            recovery.kind,
-                            &target_name,
-                            key_argument.as_deref(),
-                            error,
-                        )
-                        .into());
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             };
             println!("revoked {device_id}; manifest {manifest}; policy {policy}");
         }
