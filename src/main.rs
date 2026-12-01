@@ -510,10 +510,7 @@ fn run() -> Result<()> {
                 Some(checkout) => repository.revoke_device_in_checkout(checkout, &device_id),
                 None => repository.revoke_device(&device_id),
             });
-            let (manifest, policy) = match result {
-                Ok(result) => result,
-                Err(error) => return Err(error),
-            };
+            let (manifest, policy) = result?;
             println!("revoked {device_id}; manifest {manifest}; policy {policy}");
         }
         Command::DeviceList { target, key } => {
