@@ -1086,8 +1086,13 @@ impl<S: Storage> EncryptedRepository<S> {
         let chain =
             self.checkout_chain(&floor, &checkout, &mut progress, progress_exists, false)?;
         let current = chain.first().context("manifest chain is empty")?;
-        let _ =
-            git::ensure_refs_connected_since(repo, &current.manifest.refs, &progress.verified_refs);
+        if git::ensure_refs_connected_since(repo, &current.manifest.refs, &progress.verified_refs)
+            .is_ok()
+        {
+            progress.imported_generation = Some(current.manifest.generation);
+            progress.verified_refs = current.manifest.refs.clone();
+            checkout.write(progress.clone())?;
+        }
         Ok(current.manifest.clone())
     }
 

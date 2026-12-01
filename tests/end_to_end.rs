@@ -170,15 +170,13 @@ fn returning_client_authenticates_only_the_new_manifest_segment() {
 fn import_after_list_reads_only_the_unimported_generations() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
-    let destination = temporary.path().join("destination");
     initialize_git(&source);
-    initialize_git(&destination);
     let owner = KeyFile::generate();
     let storage = temporary.path().join("storage");
     let writer = EncryptedRepository::new(
         FilesystemStorage::new(&storage),
         owner.clone(),
-        temporary.path().join("writer-state"),
+        support::state_dir(),
     );
     writer.initialize("owner").unwrap();
     let push = |value: &str| {
@@ -192,36 +190,66 @@ fn import_after_list_reads_only_the_unimported_generations() {
                     force: false,
                 },
             )
-            .unwrap();
+            .unwrap()
     };
     push("one\n");
-    let reads = Arc::new(AtomicUsize::new(0));
-    let reader = EncryptedRepository::new(
-        CountingManifestStorage {
-            inner: FilesystemStorage::new(&storage),
-            reads: reads.clone(),
-        },
-        owner,
-        temporary.path().join("reader-state"),
-    );
-    let checkout = GitRepository::open(&destination).unwrap();
-    reader.fetch_into(&checkout, "e2ee").unwrap();
+    let packs_before_second = pack_object_paths(&storage);
     push("two\n");
+    let packs_after_second = pack_object_paths(&storage);
+    let second_generation_pack = packs_after_second
+        .into_iter()
+        .find(|path| !packs_before_second.contains(path))
+        .expect("generation two should publish a new pack");
     push("three\n");
 
-    // The helper's `list` moves the machine floor to the newest head before
-    // Git asks for the packs.
-    reader.observe_manifest(&checkout).unwrap();
-    reads.store(0, Ordering::SeqCst);
-    let latest = reader.import_packs(&checkout).unwrap();
-    assert_eq!(latest.generation, 3);
-    // The anchored head, then the one unimported predecessor: no genesis walk.
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
-    reader.fetch_into(&checkout, "e2ee").unwrap();
+    let checkout = GitRepository::open(&source).unwrap();
+    let observed = writer.observe_manifest(&checkout).unwrap();
+    assert_eq!(observed.generation, 3);
+    assert_eq!(progress(&source)["imported_generation"], 3);
     assert_eq!(
-        git(&destination, &["show", "refs/remotes/e2ee/main:note.md"]),
-        "three"
+        progress(&source)["verified_refs"]["refs/heads/main"],
+        observed.refs["refs/heads/main"]
     );
+
+    fs::remove_file(second_generation_pack).unwrap();
+    let external = temporary.path().join("external");
+    git(&source, &["clone", "-q", ".", external.to_str().unwrap()]);
+    git(&external, &["config", "user.name", "E2EE Git Test"]);
+    git(
+        &external,
+        &["config", "user.email", "git-remote-e2ee@example.invalid"],
+    );
+    commit(&external, "four\n", "four");
+    let external_writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage),
+        owner,
+        temporary.path().join("external-state"),
+    );
+    external_writer
+        .push_ref(
+            &GitRepository::open(&external).unwrap(),
+            "refs/heads/main",
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap();
+
+    let latest = writer.fetch_into(&checkout, "e2ee").unwrap();
+    assert_eq!(latest.generation, 4);
+    assert_eq!(
+        git(&source, &["show", "refs/remotes/e2ee/main:note.md"]),
+        "four"
+    );
+}
+
+fn pack_object_paths(root: &Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(root.join("packs"))
+        .unwrap()
+        .flat_map(|prefix| fs::read_dir(prefix.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect()
 }
 
 #[test]

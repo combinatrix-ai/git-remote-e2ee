@@ -321,8 +321,8 @@ fn list_only_observation_writes_binding() {
             .join("continuity.json"),
     );
     let progress = read_json(&state_dir(&destination, &key.repository_root).join("progress.json"));
-    assert!(progress["imported_generation"].is_null());
-    assert!(progress["verified_refs"].as_object().unwrap().is_empty());
+    assert_eq!(progress["imported_generation"], manifest.generation);
+    assert_eq!(progress["verified_refs"]["refs/heads/main"], source_head);
     assert_binding(&progress, &floor);
 }
 
