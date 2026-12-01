@@ -57,7 +57,8 @@ environment variable in child processes. Its supported values are
 `carrier-cache-update`, `carrier-confirmation`, `carrier-push-wait`,
 `carrier-checkout-restore`, `carrier-resolution-refresh`,
 `publication-resolution`, `directory-parent-fsync`,
-`directory-parent-fsync-retry`, `continuity-floor`, `checkout-progress`, and
+`directory-parent-fsync-retry`, `directory-head-rename-uncertain`,
+`directory-floor-sync`, `continuity-floor`, `checkout-progress`, and
 `directory-lock-release`. Multiple stages can be selected with a comma-separated
 value. It injects a local failure after or during publication; tests that use it
 are compiled only with debug assertions, and release builds ignore it.

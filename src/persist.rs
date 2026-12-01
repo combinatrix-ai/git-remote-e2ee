@@ -84,11 +84,29 @@ pub(crate) fn replace_file_durably(
 }
 
 pub(crate) fn replace_head_durably(directory: &Path, contents: &[u8]) -> Result<(), ReplaceError> {
-    replace_file_durably_with_parent_sync(directory, "HEAD", contents, false, |path| {
-        #[cfg(debug_assertions)]
-        crate::error::publication_failpoint("directory-parent-fsync").map_err(io::Error::other)?;
-        sync_directory(path)
-    })
+    replace_file_durably_with_operations(
+        directory,
+        "HEAD",
+        contents,
+        false,
+        |file, contents| file.write_all(contents),
+        |file| file.sync_all(),
+        PublishOperations {
+            rename: |temporary: &Path, destination: &Path| {
+                fs::rename(temporary, destination)?;
+                #[cfg(debug_assertions)]
+                crate::error::publication_failpoint("directory-head-rename-uncertain")
+                    .map_err(io::Error::other)?;
+                Ok(())
+            },
+            sync_parent: |path: &Path| {
+                #[cfg(debug_assertions)]
+                crate::error::publication_failpoint("directory-parent-fsync")
+                    .map_err(io::Error::other)?;
+                sync_directory(path)
+            },
+        },
+    )
 }
 
 /// The continuity floor is local security state, so new replacement files
@@ -125,19 +143,35 @@ fn replace_file_durably_with_parent_sync(
         private,
         |file, contents| file.write_all(contents),
         |file| file.sync_all(),
-        sync_parent,
+        PublishOperations {
+            rename: |source: &Path, destination: &Path| fs::rename(source, destination),
+            sync_parent,
+        },
     )
 }
 
-fn replace_file_durably_with_operations(
+struct PublishOperations<R, D> {
+    rename: R,
+    sync_parent: D,
+}
+
+fn replace_file_durably_with_operations<R, D>(
     directory: &Path,
     name: &str,
     contents: &[u8],
     private: bool,
     write_contents: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
     sync_contents: impl FnOnce(&fs::File) -> io::Result<()>,
-    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<(), ReplaceError> {
+    publish: PublishOperations<R, D>,
+) -> Result<(), ReplaceError>
+where
+    R: FnOnce(&Path, &Path) -> io::Result<()>,
+    D: FnOnce(&Path) -> io::Result<()>,
+{
+    let PublishOperations {
+        rename,
+        sync_parent,
+    } = publish;
     let directory = if directory.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -179,7 +213,7 @@ fn replace_file_durably_with_operations(
     }
     drop(file);
     durability_checkpoint(STAGE_AFTER_FILE_FLUSH);
-    if let Err(source) = fs::rename(&temporary, &destination) {
+    if let Err(source) = rename(&temporary, &destination) {
         let _ = fs::remove_file(&temporary);
         return Err(ReplaceError::Unacknowledged {
             destination: destination.clone(),
@@ -760,7 +794,10 @@ mod tests {
                         Err(std::io::Error::other("injected file flush failure"))
                     }
                 },
-                sync_directory,
+                super::PublishOperations {
+                    rename: |source: &Path, destination: &Path| fs::rename(source, destination),
+                    sync_parent: sync_directory,
+                },
             )
             .unwrap_err();
             assert!(matches!(error, ReplaceError::NotPublished { .. }));

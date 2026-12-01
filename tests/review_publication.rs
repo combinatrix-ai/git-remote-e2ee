@@ -1,14 +1,18 @@
 #![cfg(debug_assertions)]
 
+mod support;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use git_remote_e2ee::crypto::KeyFile;
+use git_remote_e2ee::error::PublicationUnknown;
 use git_remote_e2ee::policy::DeviceRoles;
 use git_remote_e2ee::repository::{EncryptedRepository, InitializeError};
 use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
+use support::PushRef;
 
 const WORKER_ENV: &str = "REVIEW_PUBLICATION_WORKER";
 const ROOT_ENV: &str = "REVIEW_PUBLICATION_ROOT";
@@ -79,6 +83,23 @@ struct DirectoryPublicationResult {
 struct DirectoryFsyncResult {
     outcome: String,
     storage_head: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DirectoryFloorSyncResult {
+    expected_id: String,
+    floor_before: String,
+    floor_after: String,
+    outcome: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CarrierPoisonResult {
+    before: String,
+    candidate: String,
+    poisoned_verify: String,
+    refreshed_verify: String,
+    stale_expected_verify: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -683,6 +704,120 @@ fn run_directory_parent_fsync_worker() {
     .unwrap();
 }
 
+fn run_directory_floor_sync_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let storage_path = root.join("directory-storage");
+    let state_home = root.join("state");
+    let owner = KeyFile::generate();
+    let repository_root = owner.repository_root.clone();
+    let owner_state = state_home.join("owner");
+    let storage = FilesystemStorage::new(&storage_path);
+    let repository = EncryptedRepository::new(storage.clone(), owner.clone(), &owner_state);
+    let expected_id = repository.initialize("owner").unwrap();
+    let owner_floor_path = owner_state.join(&repository_root).join("continuity.json");
+    let initial_floor = fs::read(&owner_floor_path).unwrap();
+    let reader = KeyFile::generate_for_repository(repository_root.clone()).unwrap();
+    repository
+        .add_device(
+            reader.public_device().unwrap(),
+            "reader",
+            DeviceRoles::reader(),
+        )
+        .unwrap();
+
+    let verify_state = state_home.join("verify");
+    let verify_floor_path = verify_state.join(&repository_root).join("continuity.json");
+    fs::create_dir_all(verify_floor_path.parent().unwrap()).unwrap();
+    fs::write(&verify_floor_path, initial_floor).unwrap();
+    let before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&verify_floor_path).unwrap()).unwrap();
+    let verifier = EncryptedRepository::new(storage, owner, &verify_state);
+    let outcome = match verifier.verify_ciphertext_expect(&expected_id) {
+        Ok(_) => "success".to_owned(),
+        Err(error) => format!("{error:#}"),
+    };
+    let after: serde_json::Value =
+        serde_json::from_slice(&fs::read(&verify_floor_path).unwrap()).unwrap();
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&DirectoryFloorSyncResult {
+            expected_id,
+            floor_before: before["head_id"].as_str().unwrap().to_owned(),
+            floor_after: after["head_id"].as_str().unwrap().to_owned(),
+            outcome,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_carrier_poison_worker() {
+    let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
+    let setup = setup_push(&root);
+    let owner = KeyFile::read(&setup.key_path).unwrap();
+    let storage = GitStorage::open_trusted_local(setup.carrier.to_str().unwrap()).unwrap();
+    let repository = EncryptedRepository::new(storage, owner, setup.state_home.join("git-e2ee"));
+    let before = git(
+        &root,
+        &[
+            "--git-dir",
+            setup.carrier.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main",
+        ],
+    );
+    let error = repository
+        .push_ref(
+            &git_remote_e2ee::gitcmd::GitRepository::open(&setup.source).unwrap(),
+            "refs/heads/main",
+            git_remote_e2ee::repository::RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+        .unwrap_err();
+    let candidate = error
+        .downcast_ref::<PublicationUnknown>()
+        .expect("failed restore did not leave publication uncertain")
+        .manifest_id
+        .clone();
+    git(
+        &root,
+        &[
+            "--git-dir",
+            setup.carrier.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/main",
+            &before,
+        ],
+    );
+    let poisoned_verify = repository
+        .verify_ciphertext_expect(&candidate)
+        .unwrap_err()
+        .to_string();
+    let refreshed_verify = if repository.verify_ciphertext_expect(&setup.genesis).is_ok() {
+        "success".to_owned()
+    } else {
+        "failed".to_owned()
+    };
+    let stale_expected_verify = repository
+        .verify_ciphertext_expect(&candidate)
+        .unwrap_err()
+        .to_string();
+    fs::write(
+        result_path(&root),
+        serde_json::to_vec(&CarrierPoisonResult {
+            before: setup.genesis,
+            candidate,
+            poisoned_verify,
+            refreshed_verify,
+            stale_expected_verify,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 fn run_expected_verify_budget_worker() {
     let root = PathBuf::from(env::var_os(ROOT_ENV).unwrap());
     let setup = setup_push(&root);
@@ -1224,6 +1359,104 @@ fn directory_head_is_unknown_when_parent_fsync_retry_fails() {
         )),
         "{}",
         result.outcome
+    );
+}
+
+#[test]
+fn directory_rename_error_requires_a_successful_parent_fsync() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_directory_parent_fsync_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "directory_rename_error_requires_a_successful_parent_fsync",
+        temporary.path(),
+        Some("directory-head-rename-uncertain,directory-parent-fsync-retry"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: DirectoryFsyncResult = load_result(temporary.path());
+    assert!(
+        result.outcome.contains(&format!(
+            "publication outcome unknown; fetch to see whether {} was published",
+            result.storage_head
+        )),
+        "{}",
+        result.outcome
+    );
+}
+
+#[test]
+fn directory_verify_expect_does_not_pin_when_head_directory_sync_fails() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_directory_floor_sync_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "directory_verify_expect_does_not_pin_when_head_directory_sync_fails",
+        temporary.path(),
+        Some("directory-floor-sync"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: DirectoryFloorSyncResult = load_result(temporary.path());
+    assert_eq!(result.floor_before, result.expected_id);
+    assert_eq!(result.floor_after, result.floor_before);
+    assert!(
+        result
+            .outcome
+            .contains("retry with git-e2ee verify <target> --expect")
+            && result.outcome.contains(&result.expected_id),
+        "{}",
+        result.outcome
+    );
+}
+
+#[test]
+fn failed_carrier_restore_poison_blocks_stale_candidate_reads() {
+    if env::var_os(WORKER_ENV).is_some() {
+        run_carrier_poison_worker();
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = child_test(
+        "failed_carrier_restore_poison_blocks_stale_candidate_reads",
+        temporary.path(),
+        Some("carrier-confirmation,carrier-checkout-restore"),
+    );
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: CarrierPoisonResult = load_result(temporary.path());
+    assert_ne!(result.candidate, result.before);
+    assert!(
+        result
+            .poisoned_verify
+            .contains("untrusted after a failed restore")
+    );
+    assert_eq!(result.refreshed_verify, "success");
+    assert!(
+        result
+            .stale_expected_verify
+            .contains("is not on the authenticated storage chain"),
+        "{}",
+        result.stale_expected_verify
     );
 }
 
