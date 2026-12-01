@@ -139,7 +139,9 @@ impl RevocationRecoveryNeeded {
 // shipped binary misreport a publication.
 #[cfg(debug_assertions)]
 pub(crate) fn publication_failpoint(stage: &str) -> anyhow::Result<()> {
-    if std::env::var("GIT_REMOTE_E2EE_TEST_FAIL_PUBLICATION").is_ok_and(|value| value == stage) {
+    if std::env::var("GIT_REMOTE_E2EE_TEST_FAIL_PUBLICATION")
+        .is_ok_and(|value| value.split(',').any(|configured| configured == stage))
+    {
         anyhow::bail!("injected publication failure at {stage}")
     }
     Ok(())

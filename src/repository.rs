@@ -26,7 +26,10 @@ use crate::manifest::{
     verify_manifest, wrap_predecessor_key,
 };
 use crate::policy::{DeviceRecord, DeviceRoles, PolicyState};
-use crate::storage::{HeadPublication, HeadPublicationFailure, ObjectKind, Storage, StoredHead};
+use crate::storage::{
+    AmbiguousPublication, CasConflict, HeadPublication, HeadPublicationFailure, ObjectKind,
+    Storage, StoredHead,
+};
 use crate::trace;
 use crate::url::safe_diagnostic;
 
@@ -239,6 +242,16 @@ struct PushPublication<'a> {
 struct CommittedManifest {
     id: String,
     publication: HeadPublication,
+}
+
+struct ManifestPublication<'a> {
+    floor: &'a FloorGuard,
+    previous: Option<&'a OpenedState>,
+    policy: &'a PolicyState,
+    parent_policy: Option<&'a PolicyState>,
+    generation_key: &'a [u8; 32],
+    authorization: ManifestAuthorization,
+    manifest: Manifest,
 }
 
 fn warn_published_step(manifest_id: &str, failed_step: &str) {
@@ -557,6 +570,62 @@ impl<S: Storage> EncryptedRepository<S> {
         }
     }
 
+    fn resolve_ambiguous_publication(
+        &self,
+        floor: &FloorGuard,
+        attempt: AmbiguousPublication,
+        candidate_id: &str,
+        parent_id: Option<&str>,
+        candidate_generation: u64,
+    ) -> Result<HeadPublication> {
+        if attempt.candidate_id != candidate_id || attempt.parent_id.as_deref() != parent_id {
+            return Err(PublicationUnknown {
+                manifest_id: candidate_id.to_owned(),
+                source: anyhow::anyhow!(
+                    "storage returned an ambiguous result for a different candidate or parent"
+                )
+                .context(format!("storage reported: {:#}", attempt.source)),
+            }
+            .into());
+        }
+
+        let ambiguous_context = format!("storage reported: {:#}", attempt.source);
+        let resolution = (|| -> Result<Option<String>> {
+            publication_failpoint("publication-resolution")?;
+            self.storage.refresh()?;
+            let pinned = floor.read()?;
+            let chain = self.read_current_chain(pinned.as_ref(), false)?;
+            let chain = self.validate_current_chain(chain, pinned.as_ref(), false)?;
+            for state in chain {
+                if state.manifest.generation == candidate_generation {
+                    if state.id == candidate_id && state.manifest.previous.as_deref() == parent_id {
+                        return Ok(None);
+                    }
+                    return Ok(Some(state.id));
+                }
+            }
+            bail!(
+                "authenticated storage chain did not reach candidate generation {candidate_generation}"
+            )
+        })();
+
+        match resolution {
+            Ok(None) => Ok(HeadPublication::default()),
+            Ok(Some(actual)) => Err(anyhow::Error::new(CasConflict {
+                expected: parent_id.map(ToOwned::to_owned),
+                actual: Some(actual),
+            })
+            .context(format!(
+                "authenticated storage chain reached candidate generation {candidate_generation} without candidate manifest {candidate_id}"
+            ))),
+            Err(error) => Err(PublicationUnknown {
+                manifest_id: candidate_id.to_owned(),
+                source: error.context(ambiguous_context),
+            }
+            .into()),
+        }
+    }
+
     fn validate_checkout_binding(
         &self,
         chain: &[OpenedState],
@@ -626,16 +695,22 @@ impl<S: Storage> EncryptedRepository<S> {
         let publication = match self.storage.publish_head(None, &id) {
             Ok(publication) => publication,
             Err(HeadPublicationFailure::Rejected(error)) => {
-                if error
-                    .downcast_ref::<crate::storage::StorageOccupied>()
-                    .is_some()
-                {
-                    return Err(InitializeError::BeforePublication(error));
-                }
-                return Err(InitializeError::PublicationUncertain(error));
+                return Err(InitializeError::BeforePublication(error));
             }
-            Err(HeadPublicationFailure::Unknown(error)) => {
-                return Err(InitializeError::PublicationUncertain(error));
+            Err(HeadPublicationFailure::Ambiguous(attempt)) => {
+                match self.resolve_ambiguous_publication(
+                    &floor,
+                    attempt,
+                    &id,
+                    None,
+                    genesis.generation,
+                ) {
+                    Ok(publication) => publication,
+                    Err(error) if error.downcast_ref::<PublicationUnknown>().is_some() => {
+                        return Err(InitializeError::PublicationUncertain(error));
+                    }
+                    Err(error) => return Err(InitializeError::BeforePublication(error)),
+                }
             }
         };
         warn_publication_bookkeeping(&id, &publication);
@@ -819,14 +894,15 @@ impl<S: Storage> EncryptedRepository<S> {
         let next = transition_manifest(current, &next_policy, policy_bytes, &next_key)?;
         next_policy.validate_successor(&current.policy)?;
         let floor_policy = next_policy.to_bytes()?;
-        let committed = match self.commit_manifest(
-            Some(current),
-            &next_policy,
-            Some(&current.policy),
-            &next_key,
-            ManifestAuthorization::PolicyTransition,
-            next.clone(),
-        ) {
+        let committed = match self.commit_manifest(ManifestPublication {
+            floor: &floor,
+            previous: Some(current),
+            policy: &next_policy,
+            parent_policy: Some(&current.policy),
+            generation_key: &next_key,
+            authorization: ManifestAuthorization::PolicyTransition,
+            manifest: next.clone(),
+        }) {
             Ok(committed) => committed,
             Err(error) if floor_failure_is_error => {
                 let unknown_id = error
@@ -1089,14 +1165,15 @@ impl<S: Storage> EncryptedRepository<S> {
             introduced_policy: None,
         };
         let floor_policy = current.policy.to_bytes()?;
-        let committed = self.commit_manifest(
-            Some(current),
-            &current.policy,
-            None,
-            &next_key,
-            ManifestAuthorization::Writer,
-            next.clone(),
-        )?;
+        let committed = self.commit_manifest(ManifestPublication {
+            floor,
+            previous: Some(current),
+            policy: &current.policy,
+            parent_policy: None,
+            generation_key: &next_key,
+            authorization: ManifestAuthorization::Writer,
+            manifest: next.clone(),
+        })?;
         let next_id = committed.id;
         warn_publication_bookkeeping(&next_id, &committed.publication);
         let floor_update = publication_failpoint("continuity-floor")
@@ -2353,15 +2430,18 @@ impl<S: Storage> EncryptedRepository<S> {
         Ok((id.to_owned(), bytes, header))
     }
 
-    fn commit_manifest(
-        &self,
-        previous: Option<&OpenedState>,
-        policy: &PolicyState,
-        parent_policy: Option<&PolicyState>,
-        generation_key: &[u8; 32],
-        authorization: ManifestAuthorization,
-        manifest: Manifest,
-    ) -> Result<CommittedManifest> {
+    fn commit_manifest(&self, publication: ManifestPublication<'_>) -> Result<CommittedManifest> {
+        let ManifestPublication {
+            floor,
+            previous,
+            policy,
+            parent_policy,
+            generation_key,
+            authorization,
+            manifest,
+        } = publication;
+        let candidate_generation = manifest.generation;
+        let parent_id = previous.map(|state| state.id.as_str());
         let id = self.seal_and_store_manifest(
             previous,
             policy,
@@ -2371,17 +2451,12 @@ impl<S: Storage> EncryptedRepository<S> {
             manifest,
         )?;
         let _cas_timer = trace::Span::new("manifest_compare_and_swap_publish");
-        match self
-            .storage
-            .publish_head(previous.map(|state| state.id.as_str()), &id)
-        {
+        match self.storage.publish_head(parent_id, &id) {
             Ok(publication) => Ok(CommittedManifest { id, publication }),
             Err(HeadPublicationFailure::Rejected(error)) => Err(error),
-            Err(HeadPublicationFailure::Unknown(source)) => Err(PublicationUnknown {
-                manifest_id: id,
-                source,
-            }
-            .into()),
+            Err(HeadPublicationFailure::Ambiguous(attempt)) => self
+                .resolve_ambiguous_publication(floor, attempt, &id, parent_id, candidate_generation)
+                .map(|publication| CommittedManifest { id, publication }),
         }
     }
 
