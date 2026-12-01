@@ -1572,11 +1572,20 @@ impl<S: Storage> EncryptedRepository<S> {
 
         let floor_id = pinned.head_id.as_str();
         let floor_generation = pinned.generation;
-        let history = self.storage.recovery_history(
+        let history = match self.storage.recovery_history(
             MAX_RECOVERY_OUTER_COMMITS,
             MAX_RECOVERY_MANIFEST_BYTES.min(budget.byte_limit.saturating_sub(budget.bytes_read)),
             MAX_RECOVERY_CANDIDATES,
-        )?;
+        ) {
+            Ok(history) => history,
+            // A long history is normal storage, not a failed diagnosis: the
+            // head is already classified, only the candidate list is partial.
+            Err(error) if error.is::<BudgetExhausted>() => {
+                report.blocked_reason = Some(format!("discovery incomplete: {error}"));
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        };
         let carrier_history = history
             .as_ref()
             .is_some_and(|history| !history.commits.is_empty());

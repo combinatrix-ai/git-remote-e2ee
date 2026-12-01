@@ -318,6 +318,60 @@ fn recover_reports_visible_descendants_of_replayed_head() {
 }
 
 #[test]
+fn recover_on_a_long_directory_history_still_reports_the_rollback() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("source");
+    let checkout = temporary.path().join("returning-checkout");
+    initialize_git(&source);
+    initialize_git(&checkout);
+    let storage_path = temporary.path().join("storage");
+    let key = KeyFile::generate();
+    let writer = EncryptedRepository::new(
+        FilesystemStorage::new(&storage_path),
+        key.clone(),
+        temporary.path().join("writer-state"),
+    );
+    writer.initialize("owner").unwrap();
+    commit(&source, "generation one\n", "first");
+    let replayed_head = publish(&writer, &source);
+    for generation in 2..=300 {
+        git(
+            &source,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                &generation.to_string(),
+            ],
+        );
+        publish(&writer, &source);
+    }
+    let reader = EncryptedRepository::new(
+        FilesystemStorage::new(&storage_path),
+        key,
+        temporary.path().join("reader-state"),
+    );
+    let checkout_repo = GitRepository::open(&checkout).unwrap();
+    reader.fetch_into(&checkout_repo, "origin").unwrap();
+    fs::write(storage_path.join("HEAD"), format!("{replayed_head}\n")).unwrap();
+
+    let report = reader.recover(&checkout_repo).unwrap();
+    assert_eq!(
+        report.classification,
+        RecoveryClass::Discontinuous,
+        "{report:?}"
+    );
+    assert!(
+        report
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("discovery incomplete")),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn recover_marks_hidden_history_incomplete() {
     let temporary = tempfile::tempdir().unwrap();
     let _cache = CACHE_LOCK.lock().unwrap();
