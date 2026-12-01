@@ -54,9 +54,9 @@ pub(crate) enum ReplaceError {
         #[source]
         source: io::Error,
     },
-    /// The rename returned, so the new bytes may be visible, but flushing the
-    /// directory failed. This is not success.
-    #[error("replace {}: published but the directory flush failed", .destination.display())]
+    /// The rename was attempted, so the new bytes may be visible, but the
+    /// operation was not durably acknowledged.
+    #[error("replace {}: rename outcome is unacknowledged", .destination.display())]
     Unacknowledged {
         destination: PathBuf,
         #[source]
@@ -122,15 +122,15 @@ fn replace_file_durably_with_mode(
     #[cfg(not(unix))]
     let _ = private;
     let mut file = options.open(&temporary).map_err(not_published)?;
-    let staged = (|| {
-        file.write_all(contents)?;
-        file.sync_all()?;
-        durability_checkpoint(STAGE_AFTER_FILE_FLUSH);
-        fs::rename(&temporary, &destination)
-    })();
-    if let Err(source) = staged {
+    file.write_all(contents).map_err(not_published)?;
+    file.sync_all().map_err(not_published)?;
+    durability_checkpoint(STAGE_AFTER_FILE_FLUSH);
+    if let Err(source) = fs::rename(&temporary, &destination) {
         let _ = fs::remove_file(&temporary);
-        return Err(not_published(source));
+        return Err(ReplaceError::Unacknowledged {
+            destination: destination.clone(),
+            source,
+        });
     }
     durability_checkpoint(STAGE_AFTER_NAME_PUBLISH);
     sync_directory(directory).map_err(|source| ReplaceError::Unacknowledged {
@@ -672,7 +672,7 @@ mod tests {
         fs::write(occupied.join("occupant"), b"x").unwrap();
         let error = replace_file_durably(directory.path(), "HEAD", b"next\n").unwrap_err();
         assert!(
-            matches!(error, ReplaceError::NotPublished { .. }),
+            matches!(error, ReplaceError::Unacknowledged { .. }),
             "{error:?}"
         );
         assert_eq!(entries(directory.path()), vec!["HEAD"]);
