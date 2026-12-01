@@ -187,6 +187,20 @@ fn checkout_for_target<'a>(
     let Some(local) = local else {
         return Ok(None);
     };
+    let target_root = KeyFile::read(&target.key)?.repository_root.clone();
+    let progress_path = local
+        .git_dir()
+        .join("git-remote-e2ee")
+        .join(&target_root)
+        .join("progress.json");
+    match std::fs::symlink_metadata(&progress_path) {
+        Ok(_) => return Ok(Some(local)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect checkout progress {}", progress_path.display()));
+        }
+    }
     let output = local.git().args(["remote"]).output()?;
     if !output.status.success() {
         bail!("could not list Git remotes in the current checkout")
@@ -195,8 +209,15 @@ fn checkout_for_target<'a>(
         let Some(url) = git_config(local, &format!("remote.{remote_name}.url"), false)? else {
             continue;
         };
-        if url.starts_with("e2ee::")
-            && StorageUrl::parse(&url).is_ok_and(|storage| storage == target.storage)
+        if !url.starts_with("e2ee::") {
+            continue;
+        }
+        let Some(key_path) = git_config(local, &format!("remote.{remote_name}.e2ee-key"), true)?
+        else {
+            continue;
+        };
+        if KeyFile::read(&PathBuf::from(key_path))
+            .is_ok_and(|remote_key| remote_key.repository_root == target_root)
         {
             return Ok(Some(local));
         }

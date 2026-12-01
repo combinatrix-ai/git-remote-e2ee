@@ -12,7 +12,7 @@ use git_remote_e2ee::gitcmd::GitRepository;
 use git_remote_e2ee::repository::{
     EncryptedRepository, PushMode, RecoveryClass, RefChange, RefPush,
 };
-use git_remote_e2ee::storage::{FilesystemStorage, ObjectKind, ObjectStage, Storage};
+use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, ObjectKind, ObjectStage, Storage};
 use support::PushRef;
 
 fn git_output(repo: &Path, args: &[&str]) -> Output {
@@ -576,6 +576,33 @@ fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
     assert_binding(&progress, &floor);
 }
 
+struct EnvironmentVariableGuard {
+    name: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvironmentVariableGuard {
+    fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(name);
+        unsafe {
+            std::env::set_var(name, value);
+        }
+        Self { name, previous }
+    }
+}
+
+impl Drop for EnvironmentVariableGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(value) = &self.previous {
+                std::env::set_var(self.name, value);
+            } else {
+                std::env::remove_var(self.name);
+            }
+        }
+    }
+}
+
 #[test]
 fn admin_cli_in_checkout_refuses_missing_floor() {
     let temporary = tempfile::tempdir().unwrap();
@@ -584,13 +611,17 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
     let storage = temporary.path().join("storage");
     let state_home = temporary.path().join("state-home");
     let key_path = temporary.path().join("owner.key.json");
+    let _cache_environment =
+        EnvironmentVariableGuard::set("GIT_REMOTE_E2EE_CACHE_DIR", state_home.join("cache"));
     initialize_git(&source);
     initialize_git(&checkout);
+    fs::create_dir_all(&storage).unwrap();
+    git(&storage, &["init", "--bare", "-q", "--initial-branch=main"]);
 
     let key = KeyFile::generate();
     key.write_new(&key_path).unwrap();
     let writer = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
+        GitStorage::open_trusted_local(&storage.display().to_string()).unwrap(),
         key.clone(),
         temporary.path().join("writer-state"),
     );
@@ -622,7 +653,7 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
         )
         .unwrap();
 
-    let url = format!("e2ee::dir:{}", storage.display());
+    let url = format!("e2ee::trusted-local:{}", storage.display());
     git(&checkout, &["remote", "add", "origin", &url]);
     git(
         &checkout,
@@ -632,15 +663,31 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
             key_path.to_str().unwrap(),
         ],
     );
-    let reader = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        state_home.join("git-e2ee"),
+    let branch_target = format!("{url}#main");
+    let direct_verify = git_e2ee(
+        &checkout,
+        &state_home,
+        &[
+            "verify",
+            &branch_target,
+            "--key",
+            key_path.to_str().unwrap(),
+        ],
     );
-    reader
-        .fetch_into(&GitRepository::open(&checkout).unwrap(), "origin")
+    assert!(
+        direct_verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct_verify.stderr)
+    );
+    assert!(
+        state_dir(&checkout, &key.repository_root)
+            .join("progress.json")
+            .exists()
+    );
+    let original_head = GitStorage::open_trusted_local(&storage.display().to_string())
+        .unwrap()
+        .read_head()
         .unwrap();
-    let original_head = fs::read(storage.join("HEAD")).unwrap();
     fs::remove_dir_all(state_home.join("git-e2ee")).unwrap();
 
     let added = KeyFile::generate_for_repository(key.repository_root.clone()).unwrap();
@@ -681,7 +728,28 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fs::read(storage.join("HEAD")).unwrap(), original_head);
+        assert_eq!(
+            GitStorage::open_trusted_local(&storage.display().to_string())
+                .unwrap()
+                .read_head()
+                .unwrap(),
+            original_head
+        );
+    }
+
+    for direct_target in [&url, &branch_target] {
+        let output = git_e2ee(
+            &checkout,
+            &state_home,
+            &["verify", direct_target, "--key", key_path.to_str().unwrap()],
+        );
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("continuity floor missing for previously used checkout"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     let other_storage = temporary.path().join("other-storage");
