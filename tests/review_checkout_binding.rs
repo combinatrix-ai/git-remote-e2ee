@@ -891,6 +891,13 @@ impl Storage for ReadonlyAfterCasStorage {
 fn published_operations_name_manifest_when_progress_write_fails() {
     use std::os::unix::fs::PermissionsExt;
 
+    let effective_uid = Command::new("id").arg("-u").output().unwrap();
+    assert!(effective_uid.status.success());
+    if String::from_utf8_lossy(&effective_uid.stdout).trim() == "0" {
+        eprintln!("skipping read-only-directory write failure check when running as root");
+        return;
+    }
+
     for operation in ["device-add", "push"] {
         let temporary = tempfile::tempdir().unwrap();
         let checkout_path = temporary.path().join("checkout");

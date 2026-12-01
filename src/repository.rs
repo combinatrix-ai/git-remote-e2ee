@@ -766,6 +766,7 @@ impl<S: Storage> EncryptedRepository<S> {
         let next_key = random_key();
         let next = transition_manifest(current, &next_policy, policy_bytes, &next_key)?;
         next_policy.validate_successor(&current.policy)?;
+        let floor_policy = next_policy.to_bytes()?;
         let manifest_id = self.commit_manifest(
             Some(current),
             &next_policy,
@@ -774,17 +775,26 @@ impl<S: Storage> EncryptedRepository<S> {
             ManifestAuthorization::PolicyTransition,
             next.clone(),
         )?;
-        floor.advance(ContinuityFloor::at(
-            &manifest_id,
-            &next,
-            next_policy.to_bytes()?,
-        ))?;
+        floor
+            .advance(ContinuityFloor::at(&manifest_id, &next, floor_policy))
+            .with_context(|| {
+                format!(
+                    "published manifest {manifest_id}, but the continuity floor could not be advanced"
+                )
+            })?;
         if let (Some(checkout), Some(progress)) = (&checkout, &mut progress) {
-            let accepted_floor = floor
-                .read()?
-                .context("policy publication did not retain its continuity floor")?;
+            let floor_id = progress
+                .binding
+                .as_ref()
+                .map(|binding| binding.floor_id.clone())
+                .context("checkout binding is unavailable")
+                .with_context(|| {
+                    format!(
+                        "published manifest {manifest_id}, but the checkout floor identity was unavailable"
+                    )
+                })?;
             progress.binding = Some(CheckoutBinding {
-                floor_id: accepted_floor.floor_id,
+                floor_id,
                 head_id: manifest_id.clone(),
                 generation: next.generation,
                 policy_generation: next.policy_generation,
@@ -1002,6 +1012,7 @@ impl<S: Storage> EncryptedRepository<S> {
             predecessor_key_wrap: Some(predecessor_key_wrap),
             introduced_policy: None,
         };
+        let floor_policy = current.policy.to_bytes()?;
         let next_id = self.commit_manifest(
             Some(current),
             &current.policy,
@@ -1010,16 +1021,25 @@ impl<S: Storage> EncryptedRepository<S> {
             ManifestAuthorization::Writer,
             next.clone(),
         )?;
-        floor.advance(ContinuityFloor::at(
-            &next_id,
-            &next,
-            current.policy.to_bytes()?,
-        ))?;
-        let accepted_floor = floor
-            .read()?
-            .context("published checkout did not retain its continuity floor")?;
+        floor
+            .advance(ContinuityFloor::at(&next_id, &next, floor_policy))
+            .with_context(|| {
+                format!(
+                    "published manifest {next_id}, but the continuity floor could not be advanced"
+                )
+            })?;
+        let floor_id = progress
+            .binding
+            .as_ref()
+            .map(|binding| binding.floor_id.clone())
+            .context("checkout binding is unavailable")
+            .with_context(|| {
+                format!(
+                    "published manifest {next_id}, but the checkout floor identity was unavailable"
+                )
+            })?;
         progress.binding = Some(CheckoutBinding {
-            floor_id: accepted_floor.floor_id,
+            floor_id,
             head_id: next_id.clone(),
             generation: next.generation,
             policy_generation: next.policy_generation,
