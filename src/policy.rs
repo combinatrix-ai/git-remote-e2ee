@@ -14,6 +14,15 @@ use crate::error::Unsupported;
 use crate::url::is_control_or_invisible;
 
 const POLICY_SIGNATURE_DOMAIN: &[u8] = domain!("policy");
+const POLICY_REGION_BASE_BYTES: usize = 512;
+const POLICY_REGION_BYTES_PER_RECORD: usize = 1024;
+const REGION_LENGTH_PREFIX_BYTES: usize = 4;
+const MAX_U64_DECIMAL_DIGITS: usize = 20;
+const JSON_NULL_BYTES: usize = 4;
+const QUOTED_SHA256_HEX_BYTES: usize = 66;
+const MAX_FUTURE_POLICY_BODY_GROWTH_BYTES: usize = (MAX_U64_DECIMAL_DIGITS - 1)
+    + (QUOTED_SHA256_HEX_BYTES - JSON_NULL_BYTES)
+    + (MAX_U64_DECIMAL_DIGITS - JSON_NULL_BYTES);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +118,50 @@ impl PolicyState {
         Ok(self.exact_object.clone())
     }
 
+    pub(crate) fn future_revocation_region_len(&self) -> Result<Option<usize>> {
+        if self.body.generation.checked_add(1).is_none() {
+            return Ok(None);
+        }
+        let active_admins = self
+            .body
+            .devices
+            .iter()
+            .filter(|device| device.active() && device.roles.administrator)
+            .count();
+        let active_readers = self
+            .body
+            .devices
+            .iter()
+            .filter(|device| device.active() && device.roles.reader)
+            .count();
+        let can_revoke = self.body.devices.iter().any(|device| {
+            device.active()
+                && (!device.roles.administrator || active_admins > 1)
+                && (!device.roles.reader || active_readers > 1)
+        });
+        if !can_revoke {
+            return Ok(None);
+        }
+
+        let region_len = policy_region_length(self.body.devices.len())?;
+        let capacity = region_len
+            .checked_sub(REGION_LENGTH_PREFIX_BYTES)
+            .context("policy region is shorter than its length prefix")?;
+        let current_bytes_len = self.to_bytes()?.len();
+        let max_encoded_growth = MAX_FUTURE_POLICY_BODY_GROWTH_BYTES
+            .checked_add(2)
+            .and_then(|bytes| bytes.checked_div(3))
+            .and_then(|groups| groups.checked_mul(4))
+            .context("future policy size overflow")?;
+        let max_future_policy_len = current_bytes_len
+            .checked_add(max_encoded_growth)
+            .context("future policy size overflow")?;
+        if max_future_policy_len > capacity {
+            bail!("policy history padding bucket cannot fit one more legitimate revocation")
+        }
+        Ok(Some(region_len))
+    }
+
     pub fn genesis(key: &KeyFile, owner_label: &str) -> Result<(Self, Vec<u8>)> {
         let public = key.public_device()?;
         let body = PolicyBody {
@@ -194,8 +247,14 @@ impl PolicyState {
             )))
         }
         let object: PolicyObject = serde_json::from_slice(bytes).context("parse policy object")?;
+        if serde_json::to_vec(&object)? != bytes {
+            bail!("policy object is not canonically encoded")
+        }
         let exact_body = BASE64.decode(object.body).context("decode policy body")?;
         let body: PolicyBody = serde_json::from_slice(&exact_body).context("parse policy body")?;
+        if serde_json::to_vec(&body)? != exact_body {
+            bail!("policy body is not canonically encoded")
+        }
         match body.admin_threshold {
             0 => bail!("policy administrator threshold must be at least one"),
             1 => {}
@@ -332,6 +391,70 @@ impl PolicyState {
         self.device(device_id)
             .is_some_and(|device| device.active() && device.roles.administrator)
     }
+}
+
+pub(crate) fn encode_policy_region(bytes: &[u8], selected_policy: &PolicyState) -> Result<Vec<u8>> {
+    let parsed = PolicyState::parse(bytes).context("parse introduced policy")?;
+    if parsed.id != selected_policy.id {
+        bail!("manifest introduced policy id does not match its sealed header")
+    }
+    pad_policy_region(bytes, parsed.body.devices.len())
+}
+
+pub(crate) fn decode_policy_region(region: &[u8]) -> Result<Vec<u8>> {
+    if region.len() < REGION_LENGTH_PREFIX_BYTES {
+        bail!("policy region is shorter than its length prefix")
+    }
+    let declared = u32::from_le_bytes(
+        region[..REGION_LENGTH_PREFIX_BYTES]
+            .try_into()
+            .expect("fixed length prefix"),
+    ) as usize;
+    let content_end = REGION_LENGTH_PREFIX_BYTES
+        .checked_add(declared)
+        .context("policy region length overflow")?;
+    if content_end > region.len() {
+        bail!("policy region declares content beyond its padded length")
+    }
+    let bytes = &region[REGION_LENGTH_PREFIX_BYTES..content_end];
+    let parsed = PolicyState::parse(bytes).context("parse padded policy content")?;
+    let expected = policy_region_length(parsed.body.devices.len())?;
+    if region.len() != expected {
+        bail!("policy region has an incorrect padded length")
+    }
+    if region[content_end..].iter().any(|byte| *byte != 0) {
+        bail!("policy region contains non-zero padding")
+    }
+    Ok(bytes.to_vec())
+}
+
+fn pad_policy_region(bytes: &[u8], record_count: usize) -> Result<Vec<u8>> {
+    let region_len = policy_region_length(record_count)?;
+    let capacity = region_len - REGION_LENGTH_PREFIX_BYTES;
+    if bytes.len() > capacity {
+        bail!("signed policy does not fit its padded history bucket")
+    }
+    let actual_len =
+        u32::try_from(bytes.len()).context("signed policy exceeds the length prefix")?;
+    let mut region = vec![0; region_len];
+    region[..REGION_LENGTH_PREFIX_BYTES].copy_from_slice(&actual_len.to_le_bytes());
+    region[REGION_LENGTH_PREFIX_BYTES..REGION_LENGTH_PREFIX_BYTES + bytes.len()]
+        .copy_from_slice(bytes);
+    Ok(region)
+}
+
+fn policy_region_length(record_count: usize) -> Result<usize> {
+    let bucket = record_count
+        .checked_next_power_of_two()
+        .context("device history count is too large")?
+        .max(4);
+    POLICY_REGION_BASE_BYTES
+        .checked_add(
+            POLICY_REGION_BYTES_PER_RECORD
+                .checked_mul(bucket)
+                .context("policy padding bucket is too large")?,
+        )
+        .context("policy region size overflow")
 }
 
 pub const MAX_DEVICE_LABEL_BYTES: usize = 64;

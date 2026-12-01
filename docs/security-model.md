@@ -54,8 +54,13 @@ It does **not** prevent:
   its revocation, which clients that never saw the revocation cannot tell apart;
 - an authorized writer making destructive changes;
 - a revoked device reading what it could read before revocation;
-- traffic analysis: update times, object sizes, total growth, and the padded
-  reader count are visible;
+- traffic analysis: the padded reader bucket `P`, historical-device bucket
+  `Q`, update times, object sizes, pack presence, and total growth are visible.
+  Within the same `P` and `Q` buckets and with the same Git-side content,
+  ciphertext length does not reveal the exact reader count or whether a policy
+  transition added or revoked a device. Bucket crossings, policy-change timing,
+  and host access logs remain observable. Format 8 does not change metadata
+  already exposed by format 7 history;
 - future quantum attacks: key exchange uses X25519.
 
 Concurrent pushes cannot silently overwrite each other as long as the storage

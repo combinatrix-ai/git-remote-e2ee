@@ -1,6 +1,6 @@
 # Design
 
-This document summarizes the implemented v7 architecture. [`spec.md`](spec.md)
+This document summarizes the implemented v8 architecture. [`spec.md`](spec.md)
 defines the protocol invariants and security claims in detail.
 
 ## Goal
@@ -200,10 +200,10 @@ branch that already exists, since it can only hold someone else's content. Each 
 A normal fast-forward push is the CAS: two candidates from the same parent
 cannot both win.
 
-The host sees outer commit timing, chunk sizes/counts, update frequency, padded
-reader count, and total growth. Public keys, device IDs, roles, signer identity,
-and membership changes are encrypted; object-size patterns can still suggest
-that a membership transition occurred. Inner Git metadata remains encrypted.
+The host sees outer commit timing, chunk sizes/counts, update frequency, the
+padded reader and historical-device buckets, and total growth. Public keys,
+device IDs, roles, signer identity, and policy contents are encrypted. Inner
+Git metadata remains encrypted.
 
 Each helper process fetches the carrier branch into a persistent bare object
 cache, then creates a disposable Git directory with an alternate pointing at
@@ -349,12 +349,12 @@ switch their remote URL.
 
 ## Anonymous recipients
 
-Storage does not see device public keys, roles, or membership changes. Format
-v4 exposed them for a structural reason: envelopes carried a recipient device
-ID so a device could find its own, and verifiers compared that ID set with a
-plaintext policy. The current design removes that exposure so storage learns
-only the padded reader count, the same class of leak as `gpg --throw-keyids` in
-git-remote-gcrypt.
+Storage does not see device public keys, roles, or the exact membership list.
+Format v4 exposed them for a structural reason: envelopes carried a recipient
+device ID so a device could find its own, and verifiers compared that ID set
+with a plaintext policy. Format 8 hides the exact active-reader count and
+historical-device count inside padded buckets, similar to the recipient
+privacy provided by `gpg --throw-keyids` in git-remote-gcrypt.
 
 ### How it works
 
@@ -390,8 +390,11 @@ git-remote-gcrypt.
    plaintext `policies/` objects. A policy travels inside the encrypted body of
    the manifest that introduces it: genesis, device add, revoke, or rotate.
    Later manifests reference it by policy ID inside their sealed header, and
-   readers reach it through the backward key chain. Storage cannot tell
-   a membership change from a content push, except by size.
+   readers reach it through the backward key chain. The policy region is padded
+   to its historical-device bucket. Storage can see when a policy transition
+   occurs, but within the same reader and history buckets and same Git-side
+   content, ciphertext length does not reveal the exact reader count or whether
+   the transition added or revoked a device.
 5. **Envelope audit.** Without visible recipient IDs, verifiers cannot compare
    an envelope ID set with the active-reader set, so a malicious writer could
    corrupt one reader's envelope unnoticed by everyone else. The sealed header
@@ -407,14 +410,16 @@ git-remote-gcrypt.
 
 ### What storage still learns
 
-The padded envelope count (an upper bound on active readers), object sizes,
-upload timing, generation count, total growth, and the opaque repository root.
-Device public keys and IDs, roles, signer identity, and membership data are
-encrypted, though size patterns can still suggest a transition.
+The padded reader bucket `P`, the historical-device bucket `Q`, object sizes,
+upload timing, generation count, pack presence, total growth, and the opaque
+repository root. Bucket crossings, policy-change timing, pack presence, and
+host access logs remain observable. Device public keys and IDs, roles, signer
+identity, and exact policy contents stay encrypted. Format 8 does not change
+metadata already exposed by format 7 history.
 
 ### Costs and limits
 
-- Format break: v7 does not read v6 or earlier repositories and ships no
+- Format break: v8 does not read v7 or earlier repositories and ships no
   migration, which is acceptable for a prototype.
 - For four or more active readers, padding adds fewer than 2x envelope metadata;
   one to three readers use the four-entry minimum.
