@@ -1469,8 +1469,12 @@ impl<S: Storage> EncryptedRepository<S> {
             None
         };
 
-        let chain = self.read_current_chain(pinned.as_ref(), full_check)?;
-        let chain = self.validate_current_chain(chain, pinned.as_ref(), full_check)?;
+        let chain = self
+            .read_current_chain(pinned.as_ref(), full_check)
+            .map_err(|error| expected_verify_budget_error(error, expected_id))?;
+        let chain = self
+            .validate_current_chain(chain, pinned.as_ref(), full_check)
+            .map_err(|error| expected_verify_budget_error(error, expected_id))?;
         if let Some((_, progress)) = &checkout_state
             && let Some(binding) = &progress.binding
         {
@@ -1480,7 +1484,8 @@ impl<S: Storage> EncryptedRepository<S> {
         let expected_is_historical = if expected_is_current {
             false
         } else if let Some(pinned) = pinned.as_ref() {
-            self.floor_history_contains(&chain, pinned, expected_id, full_check)?
+            self.floor_history_contains(&chain, pinned, expected_id, full_check)
+                .map_err(|error| expected_verify_budget_error(error, expected_id))?
         } else {
             false
         };
@@ -2645,6 +2650,14 @@ fn legacy_floor_budget_error(error: anyhow::Error, legacy_floor: bool) -> anyhow
         error.context(
             "authenticating a legacy continuity floor from genesis exceeded the normal traversal budget; run git-e2ee bootstrap <target> --force-full-check",
         )
+    } else {
+        error
+    }
+}
+
+fn expected_verify_budget_error(error: anyhow::Error, expected_id: &str) -> anyhow::Error {
+    if error.chain().any(|cause| cause.is::<BudgetExhausted>()) {
+        BudgetExhausted::expected_verify(&safe_diagnostic(expected_id)).into()
     } else {
         error
     }

@@ -47,6 +47,12 @@ impl BudgetExhausted {
     pub(crate) fn manifest_chain_bytes() -> Self {
         Self("manifest chain byte budget exhausted; run git-e2ee bootstrap <target> --force-full-check to verify the full chain explicitly".to_owned())
     }
+
+    pub(crate) fn expected_verify(manifest_id: &str) -> Self {
+        Self(format!(
+            "manifest chain budget exhausted; run git-e2ee verify <target> --expect {manifest_id} --force-full-check"
+        ))
+    }
 }
 
 /// Authenticated content is proven bad: it fails decryption, a signature,

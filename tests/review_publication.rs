@@ -77,6 +77,7 @@ struct DirectoryPublicationResult {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ExpectedVerifyResult {
+    expected_id: String,
     outcome: String,
     full_check_outcome: String,
 }
@@ -674,6 +675,7 @@ fn run_expected_verify_budget_worker() {
     fs::write(
         result_path(&root),
         serde_json::to_vec(&ExpectedVerifyResult {
+            expected_id: setup.genesis,
             outcome,
             full_check_outcome,
         })
@@ -700,6 +702,7 @@ fn run_expected_verify_ancestor_worker() {
     fs::write(
         result_path(&root),
         serde_json::to_vec(&ExpectedVerifyResult {
+            expected_id: setup.genesis,
             outcome,
             full_check_outcome: String::new(),
         })
@@ -1140,13 +1143,20 @@ fn expected_verification_keeps_the_default_traversal_budget() {
     );
     let result: ExpectedVerifyResult = load_result(temporary.path());
     assert!(
-        result
-            .outcome
-            .contains("manifest chain byte budget exhausted"),
+        result.outcome.contains("budget exhausted"),
         "{}",
         result.outcome
     );
     assert_eq!(result.full_check_outcome, "success");
+    assert!(
+        result.outcome.contains(&format!(
+            "git-e2ee verify <target> --expect {} --force-full-check",
+            result.expected_id
+        )),
+        "{}",
+        result.outcome
+    );
+    assert!(!result.outcome.contains("bootstrap"), "{}", result.outcome);
 }
 
 #[test]
