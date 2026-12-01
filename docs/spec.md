@@ -319,7 +319,11 @@ sealed audit. For each real entry it initializes `rand_chacha` 0.9.0
 device's HPKE public key using the envelope AAD, and requires byte equality
 with the corresponding stored envelope. Real audit device IDs MUST equal the
 policy's active-reader set exactly: no missing, duplicate, extra, or revoked
-readers. Dummy entries MUST have no reader mapping. HPKE Base mode does not
+readers. A publisher MUST make each dummy entry by sealing a random value, not
+the generation key, to a freshly generated recipient key that it discards. A verifier can check the real entries exactly, but it cannot
+check that a dummy maps to no reader: a writer can still seal a dummy to a
+revoked device, which is no stronger than handing that device the key through
+another channel, so it stays within the writer trust of section 13. HPKE Base mode does not
 authenticate the sender itself; signer authorization and the signature provide
 that property.
 
@@ -480,9 +484,10 @@ that reader. Garbage collection should remove losing candidates when safe.
 
 ### 8.4 Rotate a device key
 
-Rotation is one administrative transition that adds the replacement device and
-revokes the old record. Other users keep their device private keys. No pack is
-rewritten.
+Not implemented as one transition. Today a rotation is two policy transitions
+in separate generations: add the replacement device (8.2), then revoke the old
+record (8.3). Other users keep their device private keys, and no pack is
+rewritten. An atomic rotation is a planned extension (14.4).
 
 ### 8.5 Inner Git refs
 
@@ -671,24 +676,20 @@ It rejects rollback, a non-descendant manifest, policy rollback/sideways
 movement, root substitution, and generation gaps. Floor updates are serialized
 and monotonic across concurrent processes.
 
-A fresh device should receive an administrator-authorized invitation checkpoint
-through an authenticated channel containing:
+Each checkout additionally records, in its progress file, the floor
+identifier and the last head it authenticated. A checkout that has progress but
+finds no floor, a floor with another identifier, or a floor older than its
+record stops instead of re-pinning: losing the floor must not turn a known
+device into a trust-on-first-use one.
 
-```text
-repository_root
-minimum_manifest_id
-minimum_manifest_generation
-minimum_policy_id
-minimum_policy_generation
-recipient_device_id
-signing_administrator_device_id
-signature
-```
-
-The repository root delivered through that channel is the bootstrap trust
-anchor. The signature provides authorization and accountability. Storage alone
-cannot prevent freeze, present different valid forks to isolated clients, or
-prove global freshness; gossip or transparency anchoring is a separate layer.
+A fresh device, with neither a floor nor checkout progress, authenticates the
+whole chain from the owner-bound genesis of the repository root it was given.
+That root, delivered through a channel the user trusts, is the bootstrap trust
+anchor. Storage alone cannot prevent freeze, present different valid forks to
+isolated clients, or prove global freshness to such a device; an
+administrator-signed invitation checkpoint carrying a minimum manifest and
+policy is a planned extension (14.4), and gossip or transparency anchoring is a
+separate layer.
 
 ## 12. Cost model
 
@@ -779,13 +780,19 @@ beside an absent selected branch, or that layout on the selected branch,
 reports format 4 storage and refuses to initialize beside it. Moving such a
 repository means stopping every client, publishing the plaintext history from
 a trusted checkout into a new format 8 storage, re-adding the devices, and
-deleting the format 4 branch. Device key files are format 3 in both and can be
-reused when the original owner key creates the format 8 genesis.
+deleting the format 4 branch. Device key files are format 3 in both, but a
+key file being readable does not carry the root's continuity across storages.
+Creating a second genesis for an existing root is refused on any machine whose
+floor already pins that root; a machine without that floor cannot detect that
+an earlier genesis exists. Independent storage therefore takes a new owner key
+and a new root.
 
 ### 14.4 Planned extensions
 
-1. checkpoint/compaction and garbage collection with explicit authority;
-2. M-of-N administrator authorization and recovery;
-3. automatic stale-push retry with explicit merge behavior;
-4. S3 backend with conditional-write compatibility tests;
-5. optional gossip or transparency-log anchoring.
+1. checkpoint/compaction and garbage collection with explicit authority, and
+   administrator-signed invitation checkpoints for fresh devices;
+2. atomic device-key rotation as one transition;
+3. M-of-N administrator authorization and recovery;
+4. automatic stale-push retry with explicit merge behavior;
+5. S3 backend with conditional-write compatibility tests;
+6. optional gossip or transparency-log anchoring.

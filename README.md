@@ -24,9 +24,11 @@
 </p>
 
 > [!WARNING]
-> This is an early prototype. The repository format is unstable and may change
-> without a migration path. Do not use it as your only copy of anything: keep an
-> independent copy of every repository and every key.
+> This is a developer preview that has not had an independent security review.
+> Within a `0.1.x` series, the storage, floor, and key formats stay readable and
+> writable; a release that changes them bumps the minor version and ships a
+> tested migration procedure first. Do not use it as your only copy of anything:
+> keep an independent copy of every repository and every key.
 
 ## Why end-to-end encryption?
 
@@ -58,8 +60,10 @@ whole repository like gcrypt, and fixes what makes that painful to live with:
   <img src="docs/art/pillars.svg" alt="Fast: a one-line push sends 4.5 KB with plain Git, 921 MB with gcrypt, and 8.9 KB with git-remote-e2ee; bar charts compare push, fetch, and memory on the Godot repository. Safe: when two devices push at once, one wins and the other is rejected. No master key: every push gets a fresh key for each device, and a revoked device gets none for later pushes." width="860" />
 </p>
 
-- **Fast: pushes upload only what changed.** A one-line change sends about
-  9 KB. With a Git or SFTP backend such as GitHub, gcrypt re-uploads the entire
+- **Fast: pushes upload only what changed.** A one-line change added about
+  9 KB to the storage in the [benchmark](docs/benchmarks.md) (logical
+  object-store growth on a local bare repository, measured on an earlier
+  build). With a Git or SFTP backend such as GitHub, gcrypt re-uploads the entire
   encrypted history on every push: it publishes each state as a new parentless
   commit, so Git cannot skip the packs the host already has. Plain Git is still faster on small operations, because an
   encrypted remote has to verify and decrypt on the client, and the client
