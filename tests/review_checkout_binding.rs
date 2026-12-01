@@ -888,7 +888,7 @@ impl Storage for ReadonlyAfterCasStorage {
 
 #[cfg(unix)]
 #[test]
-fn published_operations_name_manifest_when_progress_write_fails() {
+fn published_operations_succeed_when_progress_write_fails() {
     use std::os::unix::fs::PermissionsExt;
 
     let effective_uid = Command::new("id").arg("-u").output().unwrap();
@@ -936,7 +936,7 @@ fn published_operations_name_manifest_when_progress_write_fails() {
             key.clone(),
             &machine_state,
         );
-        let error = if operation == "device-add" {
+        let result = if operation == "device-add" {
             let added = KeyFile::generate_for_repository(key.repository_root.clone()).unwrap();
             repository
                 .add_device_in_checkout(
@@ -945,18 +945,16 @@ fn published_operations_name_manifest_when_progress_write_fails() {
                     "reader",
                     git_remote_e2ee::policy::DeviceRoles::reader(),
                 )
-                .unwrap_err()
+                .map(|(manifest_id, _)| manifest_id)
         } else {
-            repository
-                .push_ref(
-                    &checkout,
-                    "refs/heads/main",
-                    RefChange::Update {
-                        source: "refs/heads/main",
-                        force: false,
-                    },
-                )
-                .unwrap_err()
+            repository.push_ref(
+                &checkout,
+                "refs/heads/main",
+                RefChange::Update {
+                    source: "refs/heads/main",
+                    force: false,
+                },
+            )
         };
 
         let mut permissions = fs::metadata(&checkout_directory).unwrap().permissions();
@@ -976,8 +974,10 @@ fn published_operations_name_manifest_when_progress_write_fails() {
             published_manifest
         );
         assert!(
-            format!("{error:#}").contains(&format!("published manifest {published_manifest}")),
-            "{operation}: {error:#}"
+            result
+                .as_ref()
+                .is_ok_and(|manifest_id| manifest_id == &published_manifest),
+            "{operation}: {result:?}"
         );
     }
 }

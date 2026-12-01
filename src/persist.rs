@@ -54,14 +54,21 @@ pub(crate) enum ReplaceError {
         #[source]
         source: io::Error,
     },
-    /// The rename returned, so the new bytes may be visible, but flushing the
-    /// directory failed. This is not success.
-    #[error("replace {}: published but the directory flush failed", .destination.display())]
+    /// The rename was attempted, so the new bytes may be visible, but the
+    /// operation was not durably acknowledged.
+    #[error("replace {}: rename outcome is unacknowledged", .destination.display())]
     Unacknowledged {
         destination: PathBuf,
+        phase: UnacknowledgedPhase,
         #[source]
         source: io::Error,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnacknowledgedPhase {
+    RenameAttempted,
+    ParentDirectorySync,
 }
 
 /// Replaces `directory/name` with `contents`: a uniquely named temporary in
@@ -74,6 +81,32 @@ pub(crate) fn replace_file_durably(
     contents: &[u8],
 ) -> Result<(), ReplaceError> {
     replace_file_durably_with_mode(directory, name, contents, false)
+}
+
+pub(crate) fn replace_head_durably(directory: &Path, contents: &[u8]) -> Result<(), ReplaceError> {
+    replace_file_durably_with_operations(
+        directory,
+        "HEAD",
+        contents,
+        false,
+        |file, contents| file.write_all(contents),
+        |file| file.sync_all(),
+        PublishOperations {
+            rename: |temporary: &Path, destination: &Path| {
+                fs::rename(temporary, destination)?;
+                #[cfg(debug_assertions)]
+                crate::error::publication_failpoint("directory-head-rename-uncertain")
+                    .map_err(io::Error::other)?;
+                Ok(())
+            },
+            sync_parent: |path: &Path| {
+                #[cfg(debug_assertions)]
+                crate::error::publication_failpoint("directory-parent-fsync")
+                    .map_err(io::Error::other)?;
+                sync_directory(path)
+            },
+        },
+    )
 }
 
 /// The continuity floor is local security state, so new replacement files
@@ -93,6 +126,52 @@ fn replace_file_durably_with_mode(
     contents: &[u8],
     private: bool,
 ) -> Result<(), ReplaceError> {
+    replace_file_durably_with_parent_sync(directory, name, contents, private, sync_directory)
+}
+
+fn replace_file_durably_with_parent_sync(
+    directory: &Path,
+    name: &str,
+    contents: &[u8],
+    private: bool,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), ReplaceError> {
+    replace_file_durably_with_operations(
+        directory,
+        name,
+        contents,
+        private,
+        |file, contents| file.write_all(contents),
+        |file| file.sync_all(),
+        PublishOperations {
+            rename: |source: &Path, destination: &Path| fs::rename(source, destination),
+            sync_parent,
+        },
+    )
+}
+
+struct PublishOperations<R, D> {
+    rename: R,
+    sync_parent: D,
+}
+
+fn replace_file_durably_with_operations<R, D>(
+    directory: &Path,
+    name: &str,
+    contents: &[u8],
+    private: bool,
+    write_contents: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+    sync_contents: impl FnOnce(&fs::File) -> io::Result<()>,
+    publish: PublishOperations<R, D>,
+) -> Result<(), ReplaceError>
+where
+    R: FnOnce(&Path, &Path) -> io::Result<()>,
+    D: FnOnce(&Path) -> io::Result<()>,
+{
+    let PublishOperations {
+        rename,
+        sync_parent,
+    } = publish;
     let directory = if directory.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -122,19 +201,30 @@ fn replace_file_durably_with_mode(
     #[cfg(not(unix))]
     let _ = private;
     let mut file = options.open(&temporary).map_err(not_published)?;
-    let staged = (|| {
-        file.write_all(contents)?;
-        file.sync_all()?;
-        durability_checkpoint(STAGE_AFTER_FILE_FLUSH);
-        fs::rename(&temporary, &destination)
-    })();
-    if let Err(source) = staged {
+    if let Err(source) = write_contents(&mut file, contents) {
+        drop(file);
         let _ = fs::remove_file(&temporary);
         return Err(not_published(source));
     }
+    if let Err(source) = sync_contents(&file) {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(not_published(source));
+    }
+    drop(file);
+    durability_checkpoint(STAGE_AFTER_FILE_FLUSH);
+    if let Err(source) = rename(&temporary, &destination) {
+        let _ = fs::remove_file(&temporary);
+        return Err(ReplaceError::Unacknowledged {
+            destination: destination.clone(),
+            phase: UnacknowledgedPhase::RenameAttempted,
+            source,
+        });
+    }
     durability_checkpoint(STAGE_AFTER_NAME_PUBLISH);
-    sync_directory(directory).map_err(|source| ReplaceError::Unacknowledged {
+    sync_parent(directory).map_err(|source| ReplaceError::Unacknowledged {
         destination: destination.clone(),
+        phase: UnacknowledgedPhase::ParentDirectorySync,
         source,
     })
 }
@@ -311,7 +401,8 @@ mod tests {
 
     use super::{
         ReplaceError, STAGE_AFTER_ACKNOWLEDGE, STAGE_AFTER_FILE_FLUSH, STAGE_AFTER_NAME_PUBLISH,
-        create_dir_all_durable, replace_file_durably, set_durability_hook, sync_directory,
+        create_dir_all_durable, replace_file_durably, replace_file_durably_with_operations,
+        set_durability_hook, sync_directory,
     };
     use crate::continuity::testing_write_floor;
     use crate::crypto::object_id;
@@ -672,11 +763,47 @@ mod tests {
         fs::write(occupied.join("occupant"), b"x").unwrap();
         let error = replace_file_durably(directory.path(), "HEAD", b"next\n").unwrap_err();
         assert!(
-            matches!(error, ReplaceError::NotPublished { .. }),
+            matches!(error, ReplaceError::Unacknowledged { .. }),
             "{error:?}"
         );
         assert_eq!(entries(directory.path()), vec!["HEAD"]);
         assert_eq!(entries(&occupied), vec!["occupant"]);
+    }
+
+    #[test]
+    fn failed_temporary_write_or_flush_removes_the_temporary() {
+        for fail_write in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            fs::write(directory.path().join("state"), b"old").unwrap();
+            let error = replace_file_durably_with_operations(
+                directory.path(),
+                "state",
+                b"new",
+                false,
+                |file, contents| {
+                    if fail_write {
+                        Err(std::io::Error::other("injected write failure"))
+                    } else {
+                        file.write_all(contents)
+                    }
+                },
+                |file| {
+                    if fail_write {
+                        file.sync_all()
+                    } else {
+                        Err(std::io::Error::other("injected file flush failure"))
+                    }
+                },
+                super::PublishOperations {
+                    rename: |source: &Path, destination: &Path| fs::rename(source, destination),
+                    sync_parent: sync_directory,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error, ReplaceError::NotPublished { .. }));
+            assert_eq!(fs::read(directory.path().join("state")).unwrap(), b"old");
+            assert_eq!(entries(directory.path()), vec!["state"]);
+        }
     }
 
     #[test]

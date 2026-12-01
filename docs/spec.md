@@ -189,6 +189,10 @@ checks `FORMAT` first: no `HEAD` and no `FORMAT` means uninitialized; a
 git-remote-e2ee reads format 8`. `FORMAT` is unauthenticated and only selects
 that message; authenticity comes from the signed manifests.
 
+On a Git carrier, `HEAD` and `FORMAT` MUST each be regular files with tree mode
+`100644`. Mode `100755`, symlinks, trees, gitlinks, and other non-regular entries
+are rejected.
+
 A manifest object MUST be the exact byte encoding its writer produced: one
 JSON object with the members `header`, `sealed_header_ciphertext`, and
 `body_ciphertext` in that order and no insignificant whitespace. Readers MUST
@@ -525,9 +529,9 @@ Every normal traversal applies a fixed cumulative budget before retaining or
 decrypting each predecessor. This version limits each traversal to 64 MiB of
 encrypted manifest data and 1,000,000 estimated cryptographic operations.
 An over-limit traversal is rejected without advancing the machine continuity
-floor. Explicit `bootstrap --force-full-check` authenticates the full chain
-without these cumulative limits, while retaining per-object limits; its time
-and memory costs grow with history length.
+floor. Explicit `bootstrap --force-full-check` and `verify --force-full-check`
+authenticate the full chain without these cumulative limits, while retaining
+per-object limits; their time and memory costs grow with history length.
 
 A returning client whose machine floor contains the authenticated
 manifest and policy traverses from `HEAD` to that exact manifest ID, validates

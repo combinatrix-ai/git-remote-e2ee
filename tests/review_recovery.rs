@@ -13,6 +13,8 @@ use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 use support::PushRef;
 
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
+const CARRIER_RECOVERY_WORKER_ENV: &str = "REVIEW_CARRIER_INVALID_HEAD_WORKER";
+const CARRIER_RECOVERY_ROOT_ENV: &str = "REVIEW_CARRIER_INVALID_HEAD_ROOT";
 
 fn git_output(repository: &Path, args: &[&str]) -> Output {
     Command::new("git")
@@ -437,6 +439,118 @@ fn recover_marks_hidden_history_incomplete() {
         visible_tip
     );
     assert_eq!(git(&carrier, &["show", "main:HEAD"]), "not-a-manifest");
+}
+
+#[test]
+fn carrier_recovery_searches_past_an_oversized_or_nonregular_head() {
+    if env::var_os(CARRIER_RECOVERY_WORKER_ENV).is_some() {
+        run_carrier_invalid_head_recovery(&PathBuf::from(
+            env::var_os(CARRIER_RECOVERY_ROOT_ENV).unwrap(),
+        ));
+        return;
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "carrier_recovery_searches_past_an_oversized_or_nonregular_head",
+            "--nocapture",
+        ])
+        .env(CARRIER_RECOVERY_WORKER_ENV, "1")
+        .env(CARRIER_RECOVERY_ROOT_ENV, temporary.path())
+        .env("GIT_REMOTE_E2EE_CACHE_DIR", temporary.path().join("cache"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "worker failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_carrier_invalid_head_recovery(root: &Path) {
+    for corruption in ["oversized", "nonregular"] {
+        let case_root = root.join(corruption);
+        fs::create_dir_all(&case_root).unwrap();
+        let carrier = case_root.join("carrier.git");
+        git(
+            &case_root,
+            &["init", "--bare", "-q", carrier.to_str().unwrap()],
+        );
+        let source = case_root.join("source");
+        let checkout = case_root.join("checkout");
+        initialize_git(&source);
+        initialize_git(&checkout);
+
+        let key = KeyFile::generate();
+        let state_dir = case_root.join("machine-state");
+        let repository = EncryptedRepository::new(
+            GitStorage::open_trusted_local(carrier.to_str().unwrap()).unwrap(),
+            key.clone(),
+            &state_dir,
+        );
+        repository.initialize("owner").unwrap();
+        commit(&source, "recoverable content\n", "publish recoverable head");
+        let recoverable_head = publish(&repository, &source);
+
+        let editor = clone_carrier(&case_root, &carrier, "editor");
+        if corruption == "oversized" {
+            fs::write(editor.join("HEAD"), vec![b'x'; 4097]).unwrap();
+            git(&editor, &["add", "HEAD"]);
+        } else {
+            let bytes = editor.join("replacement-head");
+            fs::write(&bytes, b"not-a-manifest\n").unwrap();
+            let object_id = git(&editor, &["hash-object", "-w", "replacement-head"]);
+            git(
+                &editor,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "120000",
+                    &object_id,
+                    "HEAD",
+                ],
+            );
+        }
+        git(&editor, &["commit", "-q", "-m", "corrupt carrier HEAD"]);
+        git(&editor, &["push", "-q", "origin", "main"]);
+
+        let report = recover_carrier(&carrier, key.clone(), &state_dir, &checkout);
+        assert_eq!(report.classification, RecoveryClass::Invalid, "{report:?}");
+        assert!(
+            report
+                .candidates
+                .iter()
+                .any(|candidate| candidate.manifest_id == recoverable_head),
+            "recovery did not search earlier carrier commits: {report:?}"
+        );
+
+        let ordinary = EncryptedRepository::new(
+            GitStorage::open_trusted_local(carrier.to_str().unwrap()).unwrap(),
+            key,
+            &state_dir,
+        );
+        assert!(
+            ordinary.verify_ciphertext().is_err(),
+            "ordinary verification accepted a {corruption} carrier HEAD"
+        );
+        assert!(
+            ordinary
+                .push_ref(
+                    &GitRepository::open(&source).unwrap(),
+                    "refs/heads/main",
+                    RefChange::Update {
+                        source: "refs/heads/main",
+                        force: false,
+                    },
+                )
+                .is_err(),
+            "ordinary push accepted a {corruption} carrier HEAD"
+        );
+    }
 }
 
 #[test]

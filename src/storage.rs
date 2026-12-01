@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -15,7 +16,9 @@ use thiserror::Error;
 
 use crate::bounded::{self, Bounded, Opened};
 use crate::catfile::{BatchHeader, CatFile, GitObjectType};
-use crate::error::{BudgetExhausted, ObjectUnavailable, Unsupported};
+use crate::error::{
+    BudgetExhausted, ObjectUnavailable, PublicationUnknown, Unsupported, publication_failpoint,
+};
 use crate::gitcmd::{self, GitRepository};
 use crate::refname;
 use crate::trace;
@@ -27,6 +30,138 @@ pub struct CasConflict {
     pub expected: Option<String>,
     pub actual: Option<String>,
 }
+
+#[derive(Debug, Default)]
+pub struct HeadPublication {
+    pub carrier_cache_update_error: Option<anyhow::Error>,
+    pub directory_lock_release_error: Option<anyhow::Error>,
+}
+
+fn warn_direct_publication_warnings(manifest_id: &str, publication: &HeadPublication) {
+    if publication.carrier_cache_update_error.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "e2ee: warning: published manifest {manifest_id}; carrier cache update failed"
+        );
+    }
+    if publication.directory_lock_release_error.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "e2ee: warning: published manifest {manifest_id}; directory storage lock release failed"
+        );
+    }
+}
+
+#[derive(Debug)]
+pub struct AmbiguousPublication {
+    pub candidate_id: String,
+    pub parent_id: Option<String>,
+    pub source: anyhow::Error,
+    resolution_blocked: bool,
+    parent_directory_sync_required: bool,
+}
+
+impl AmbiguousPublication {
+    pub fn new(candidate_id: &str, parent_id: Option<&str>, source: anyhow::Error) -> Self {
+        Self {
+            candidate_id: candidate_id.to_owned(),
+            parent_id: parent_id.map(ToOwned::to_owned),
+            source,
+            resolution_blocked: false,
+            parent_directory_sync_required: false,
+        }
+    }
+
+    fn block_resolution(mut self) -> Self {
+        self.resolution_blocked = true;
+        self
+    }
+
+    fn require_parent_directory_sync(mut self) -> Self {
+        self.parent_directory_sync_required = true;
+        self
+    }
+
+    pub(crate) fn resolution_is_blocked(&self) -> bool {
+        self.resolution_blocked
+    }
+}
+
+#[derive(Debug)]
+pub enum HeadPublicationFailure {
+    Rejected(anyhow::Error),
+    Ambiguous(AmbiguousPublication),
+}
+
+impl HeadPublicationFailure {
+    pub fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Rejected(error) => error,
+            Self::Ambiguous(attempt) => PublicationUnknown {
+                manifest_id: attempt.candidate_id,
+                source: attempt.source,
+            }
+            .into(),
+        }
+    }
+
+    fn add_restore_failure(self, restore: anyhow::Error) -> Self {
+        match self {
+            Self::Rejected(error) => Self::Rejected(error.context(format!(
+                "restoring the carrier checkout after a failed publication also failed: {restore:#}"
+            ))),
+            Self::Ambiguous(mut attempt) => {
+                attempt = attempt.block_resolution();
+                attempt.source = attempt.source.context(format!(
+                    "restoring the carrier checkout after an unconfirmed publication also failed: {restore:#}"
+                ));
+                Self::Ambiguous(attempt)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for HeadPublicationFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(error) => write!(formatter, "publication rejected: {error:#}"),
+            Self::Ambiguous(attempt) => write!(
+                formatter,
+                "publication outcome ambiguous for candidate manifest {}: {:#}",
+                attempt.candidate_id, attempt.source
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HeadPublicationFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected(error) => Some(error.as_ref()),
+            Self::Ambiguous(attempt) => Some(attempt.source.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for HeadPublicationFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Rejected(error)
+    }
+}
+
+impl From<CasConflict> for HeadPublicationFailure {
+    fn from(error: CasConflict) -> Self {
+        Self::Rejected(anyhow::Error::new(error))
+    }
+}
+
+impl From<std::io::Error> for HeadPublicationFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Rejected(error.into())
+    }
+}
+
+pub type HeadPublicationResult = std::result::Result<HeadPublication, HeadPublicationFailure>;
 
 /// Storage holds content this tool did not write where a genesis head would
 /// go. Returned before anything is written.
@@ -129,7 +264,33 @@ pub trait Storage {
         Ok(false)
     }
 
+    fn refresh_for_recovery(&self) -> Result<bool> {
+        self.refresh()
+    }
+
+    fn sync_head_parent_before_floor_advance(&self, _retry_manifest_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn prepare_publication_resolution(&self, _attempt: &AmbiguousPublication) -> Result<()> {
+        self.refresh().map(|_| ())
+    }
+
     fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> Result<()>;
+
+    fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        self.compare_and_swap_head(expected, next)
+            .map(|()| HeadPublication::default())
+            .map_err(|error| {
+                if error.downcast_ref::<CasConflict>().is_some() {
+                    HeadPublicationFailure::Rejected(error)
+                } else {
+                    HeadPublicationFailure::Ambiguous(AmbiguousPublication::new(
+                        next, expected, error,
+                    ))
+                }
+            })
+    }
 
     fn observe_head(&self) -> Result<HeadObservation> {
         let head_id = self.read_head()?;
@@ -494,29 +655,76 @@ impl Storage for FilesystemStorage {
             .transpose()
     }
 
+    fn prepare_publication_resolution(&self, attempt: &AmbiguousPublication) -> Result<()> {
+        if attempt.resolution_is_blocked() {
+            bail!("publication resolution was blocked by a failed carrier checkout restore")
+        }
+        if attempt.parent_directory_sync_required {
+            publication_failpoint("directory-parent-fsync-retry")?;
+            crate::persist::sync_directory(&self.root)
+                .context("retrying the storage HEAD parent-directory flush")?;
+        }
+        Ok(())
+    }
+
+    fn sync_head_parent_before_floor_advance(&self, retry_manifest_id: &str) -> Result<()> {
+        (|| {
+            publication_failpoint("directory-floor-sync").map_err(std::io::Error::other)?;
+            crate::persist::sync_directory(&self.root)
+        })()
+        .with_context(|| {
+            format!(
+                "flushing the storage HEAD directory before pinning manifest {retry_manifest_id}; retry with git-e2ee verify <target> --expect {retry_manifest_id}"
+            )
+        })
+    }
+
     fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> Result<()> {
-        validate_id(next)?;
-        let lock = self.lock_file()?;
-        lock.lock_exclusive()?;
-        let actual = self.read_head()?;
+        self.publish_head(expected, next)
+            .map(|publication| warn_direct_publication_warnings(next, &publication))
+            .map_err(HeadPublicationFailure::into_error)
+    }
+
+    fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        validate_id(next).map_err(HeadPublicationFailure::Rejected)?;
+        let lock = self.lock_file().map_err(HeadPublicationFailure::Rejected)?;
+        lock.lock_exclusive()
+            .map_err(|error| HeadPublicationFailure::Rejected(error.into()))?;
+        let actual = self.read_head().map_err(HeadPublicationFailure::Rejected)?;
         if actual.as_deref() != expected {
-            fs2::FileExt::unlock(&lock)?;
-            return Err(CasConflict {
-                expected: expected.map(ToOwned::to_owned),
-                actual,
-            }
-            .into());
+            let _ = fs2::FileExt::unlock(&lock);
+            return Err(HeadPublicationFailure::Rejected(
+                CasConflict {
+                    expected: expected.map(ToOwned::to_owned),
+                    actual,
+                }
+                .into(),
+            ));
         }
         if actual.is_none()
             && let Err(error) = self.write_genesis_files()
         {
-            fs2::FileExt::unlock(&lock)?;
-            return Err(error);
+            let _ = fs2::FileExt::unlock(&lock);
+            return Err(HeadPublicationFailure::Rejected(error));
         }
 
-        crate::persist::replace_file_durably(&self.root, "HEAD", format!("{next}\n").as_bytes())?;
-        fs2::FileExt::unlock(&lock)?;
-        Ok(())
+        crate::persist::replace_head_durably(&self.root, format!("{next}\n").as_bytes()).map_err(
+            |error| match error {
+                crate::persist::ReplaceError::Unacknowledged { .. } => {
+                    HeadPublicationFailure::Ambiguous(
+                        AmbiguousPublication::new(next, expected, error.into())
+                            .require_parent_directory_sync(),
+                    )
+                }
+                error => HeadPublicationFailure::Rejected(error.into()),
+            },
+        )?;
+        let unlock_error = fs2::FileExt::unlock(&lock).err().map(anyhow::Error::from);
+        let injected_unlock_error = publication_failpoint("directory-lock-release").err();
+        Ok(HeadPublication {
+            directory_lock_release_error: unlock_error.or(injected_unlock_error),
+            ..HeadPublication::default()
+        })
     }
 
     fn observe_head(&self) -> Result<HeadObservation> {
@@ -686,6 +894,7 @@ pub struct GitStorage {
     /// starting a second storage beside it.
     format_4_branch: bool,
     state: Mutex<GitStorageState>,
+    poisoned: AtomicBool,
     manifest_listings: Mutex<Option<CarrierListingCache>>,
     pack_listings: Mutex<Option<CarrierListingCache>>,
 }
@@ -1039,6 +1248,9 @@ impl GitStorage {
         let format_4_branch = base_commit.is_none()
             && branch != FORMAT_4_BRANCH
             && remote_has_branch(&cache.path, remote, FORMAT_4_BRANCH, trusted_local)?;
+        if let Some(commit) = &base_commit {
+            read_carrier_format_at(&cache.path, commit)?;
+        }
         drop(cache);
 
         Ok(Self {
@@ -1049,6 +1261,7 @@ impl GitStorage {
             trusted_local,
             format_4_branch,
             state: Mutex::new(GitStorageState { base_commit }),
+            poisoned: AtomicBool::new(false),
             manifest_listings: Mutex::new(None),
             pack_listings: Mutex::new(None),
         })
@@ -1056,6 +1269,13 @@ impl GitStorage {
 
     fn root(&self) -> &Path {
         self.checkout.path()
+    }
+
+    fn ensure_checkout_healthy(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            bail!("carrier checkout is untrusted after a failed restore; refresh it before reading")
+        }
+        Ok(())
     }
 
     fn object_directory(&self, kind: ObjectKind, id: &str) -> Result<PathBuf> {
@@ -1154,16 +1374,44 @@ impl GitStorage {
         ))
     }
 
-    /// The manifest ID a conflicting remote tip names, for diagnostics only:
-    /// a tip whose HEAD is missing or malformed still wins the conflict.
-    fn conflicting_head(&self, commit: Option<&str>) -> Option<String> {
-        self.stored_head_at_commit(commit?).ok()??.head_id()
+    fn refresh_from_remote(&self) -> Result<bool> {
+        self.refresh_from_remote_with_invalid_head(false)
+    }
+
+    fn refresh_from_remote_for_recovery(&self) -> Result<bool> {
+        self.refresh_from_remote_with_invalid_head(true)
+    }
+
+    fn refresh_from_remote_with_invalid_head(&self, allow_invalid_head: bool) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?;
+        let previous_tip = state.base_commit.clone();
+        let mut cache = CarrierCache::lock(&self.remote, &self.branch)?;
+        let remote_tip = cache.refresh(&self.remote, &self.branch, self.trusted_local)?;
+        if let Some(commit) = &remote_tip {
+            if allow_invalid_head {
+                read_carrier_format_at(&cache.path, commit)?;
+            } else {
+                read_carrier_root_files_at(&cache.path, commit)?;
+            }
+        }
+        if let Err(error) = self.restore_checkout(&remote_tip) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(error).context("restore carrier checkout to the fetched remote state");
+        }
+        state.base_commit = remote_tip.clone();
+        self.poisoned.store(false, Ordering::Release);
+        Ok(remote_tip != previous_tip)
     }
 
     fn stored_head_at_commit(&self, commit: &str) -> Result<Option<StoredHead>> {
-        Ok(StoredHead::from_bounded(carrier_blob(
-            self.root(),
-            &format!("{commit}:HEAD"),
+        let git_dir = GitRepository::owned_work_tree(self.root()).git_dir();
+        Ok(StoredHead::from_bounded(read_carrier_file_at(
+            &git_dir,
+            commit,
+            "HEAD",
             MAX_HEAD_BYTES,
         )?))
     }
@@ -1397,14 +1645,17 @@ impl GitStorage {
         expected: Option<String>,
         base_commit: &Option<String>,
         cache: &mut CarrierCache,
-    ) -> Result<String> {
+    ) -> std::result::Result<(String, HeadPublication), HeadPublicationFailure> {
         let result = self.commit_and_push_head(next, expected, base_commit, cache);
         if let Err(error) = result {
-            return Err(match self.restore_checkout(base_commit) {
+            let restore = publication_failpoint("carrier-checkout-restore")
+                .and_then(|()| self.restore_checkout(base_commit));
+            return Err(match restore {
                 Ok(()) => error,
-                Err(restore) => error.context(format!(
-                    "restoring the carrier checkout after a failed publication also failed: {restore:#}"
-                )),
+                Err(restore) => {
+                    self.poisoned.store(true, Ordering::Release);
+                    error.add_restore_failure(restore)
+                }
             });
         }
         result
@@ -1416,7 +1667,7 @@ impl GitStorage {
         expected: Option<String>,
         base_commit: &Option<String>,
         cache: &mut CarrierCache,
-    ) -> Result<String> {
+    ) -> std::result::Result<(String, HeadPublication), HeadPublicationFailure> {
         self.write_checkout_head(next, base_commit.is_none())?;
         let add_timer = trace::Span::new("carrier_git_add");
         stage_carrier_checkout(self.root(), &cache.path.join("objects"))?;
@@ -1445,32 +1696,69 @@ impl GitStorage {
         )?;
         drop(commit_timer);
         let push_timer = trace::Span::new("carrier_git_push");
-        let push = GitRepository::owned_work_tree(self.root())
+        let target_ref = format!("refs/heads/{}", self.branch);
+        let mut child = GitRepository::owned_work_tree(self.root())
             .transport(self.trusted_local)
             .args(["push", "--quiet", "--no-verify", self.remote.as_str()])
-            .arg(format!("HEAD:refs/heads/{}", self.branch))
-            .output()?;
-        drop(push_timer);
-        if !push.status.success() {
-            let push_error = anyhow::anyhow!("git push carrier branch failed ({})", push.status);
-            // Only an observed move of the remote tip is a lost race; a push
-            // refused for any other reason leaves the tip at `base_commit`.
-            let Ok(latest) = cache.refresh(&self.remote, &self.branch, self.trusted_local) else {
-                return Err(push_error);
-            };
-            if latest.as_deref() != Some(new_commit.as_str()) {
-                if latest == *base_commit {
-                    return Err(push_error);
-                }
-                return Err(CasConflict {
-                    expected,
-                    actual: self.conflicting_head(latest.as_deref()),
-                }
-                .into());
-            }
+            .arg(format!("{target_ref}:{target_ref}"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if expected.is_some()
+            && let Err(error) = publication_failpoint("carrier-push-wait")
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HeadPublicationFailure::Ambiguous(
+                AmbiguousPublication::new(
+                    next,
+                    expected.as_deref(),
+                    error.context(format!(
+                        "waiting for carrier push of candidate manifest {next}"
+                    )),
+                ),
+            ));
         }
-        cache.update_published_tip(&new_commit)?;
-        Ok(new_commit)
+        let push = child.wait_with_output().map_err(|error| {
+            HeadPublicationFailure::Ambiguous(AmbiguousPublication::new(
+                next,
+                expected.as_deref(),
+                anyhow::Error::new(error).context(format!(
+                    "collecting carrier push result for candidate manifest {next}"
+                )),
+            ))
+        })?;
+        drop(push_timer);
+        if push.status.success()
+            && expected.is_some()
+            && let Err(error) = publication_failpoint("carrier-confirmation")
+        {
+            return Err(HeadPublicationFailure::Ambiguous(
+                AmbiguousPublication::new(next, expected.as_deref(), error),
+            ));
+        }
+        if !push.status.success() {
+            return Err(HeadPublicationFailure::Ambiguous(
+                AmbiguousPublication::new(
+                    next,
+                    expected.as_deref(),
+                    anyhow::anyhow!("git push carrier branch failed ({})", push.status),
+                ),
+            ));
+        }
+        let cache_update_error = if expected.is_some() {
+            publication_failpoint("carrier-cache-update").err()
+        } else {
+            None
+        }
+        .or_else(|| cache.update_published_tip(&new_commit).err());
+        Ok((
+            new_commit,
+            HeadPublication {
+                carrier_cache_update_error: cache_update_error,
+                ..HeadPublication::default()
+            },
+        ))
     }
 
     /// Points the local branch and index back at `base_commit` and removes
@@ -1527,6 +1815,7 @@ impl GitStorage {
 
 impl Storage for GitStorage {
     fn begin_object(&self, kind: ObjectKind) -> Result<Box<dyn ObjectStage>> {
+        self.ensure_checkout_healthy()?;
         let mut random = [0_u8; 8];
         OsRng.fill_bytes(&mut random);
         let staging = self.root().join(format!(".stage-{}", hex::encode(random)));
@@ -1546,8 +1835,15 @@ impl Storage for GitStorage {
     }
 
     fn open_object(&self, kind: ObjectKind, id: &str) -> Result<Box<dyn Read + Send>> {
+        self.ensure_checkout_healthy()?;
         let directory = self.object_directory(kind, id)?;
-        if directory.exists() {
+        // Restoring a failed publication can leave empty directories while the committed tree still has the object.
+        let has_local_chunks = if directory.exists() {
+            fs::read_dir(&directory)?.next().transpose()?.is_some()
+        } else {
+            false
+        };
+        if has_local_chunks {
             let paths = validated_chunk_paths(&directory)?;
             return Ok(Box::new(ChunkReader {
                 paths,
@@ -1573,27 +1869,49 @@ impl Storage for GitStorage {
     }
 
     fn read_head(&self) -> Result<Option<String>> {
+        self.ensure_checkout_healthy()?;
+        let base_commit = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?
+            .base_commit
+            .clone();
+        if let Some(commit) = base_commit {
+            let git_dir = GitRepository::owned_work_tree(self.root()).git_dir();
+            read_carrier_root_files_at(&git_dir, &commit)?;
+        }
         // `open` refreshed the remote before constructing this checkout; CAS
         // refreshes again before trusting this snapshot for a write.
         self.local_head()
     }
 
     fn refresh(&self) -> Result<bool> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?;
-        let mut cache = CarrierCache::lock(&self.remote, &self.branch)?;
-        let remote_tip = cache.refresh(&self.remote, &self.branch, self.trusted_local)?;
-        if remote_tip == state.base_commit {
-            return Ok(false);
+        self.refresh_from_remote()
+    }
+
+    fn refresh_for_recovery(&self) -> Result<bool> {
+        self.refresh_from_remote_for_recovery()
+    }
+
+    fn prepare_publication_resolution(&self, attempt: &AmbiguousPublication) -> Result<()> {
+        if attempt.resolution_is_blocked() {
+            bail!("carrier checkout restoration failed after an ambiguous publication")
         }
-        self.restore_checkout(&remote_tip)?;
-        state.base_commit = remote_tip;
-        Ok(true)
+        publication_failpoint("carrier-resolution-refresh")?;
+        self.refresh_from_remote()?;
+        Ok(())
     }
 
     fn compare_and_swap_head(&self, expected: Option<&str>, next: &str) -> Result<()> {
+        self.publish_head(expected, next)
+            .map(|publication| warn_direct_publication_warnings(next, &publication))
+            .map_err(HeadPublicationFailure::into_error)
+    }
+
+    fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        if let Err(error) = self.ensure_checkout_healthy() {
+            return Err(HeadPublicationFailure::Rejected(error));
+        }
         validate_id(next)?;
         let mut state = self
             .state
@@ -1603,10 +1921,20 @@ impl Storage for GitStorage {
         let refresh_timer = trace::Span::new("carrier_cas_refresh");
         let remote_tip = cache.refresh(&self.remote, &self.branch, self.trusted_local)?;
         drop(refresh_timer);
+        let remote_head = remote_tip
+            .as_deref()
+            .map(|commit| {
+                let (_, head) = read_carrier_root_files_at(&cache.path, commit)?;
+                Ok::<_, anyhow::Error>(
+                    StoredHead::from_bounded(head).and_then(|stored| stored.head_id()),
+                )
+            })
+            .transpose()?
+            .flatten();
         if remote_tip != state.base_commit {
             return Err(CasConflict {
                 expected: expected.map(ToOwned::to_owned),
-                actual: self.conflicting_head(remote_tip.as_deref()),
+                actual: remote_head,
             }
             .into());
         }
@@ -1621,18 +1949,42 @@ impl Storage for GitStorage {
         if actual.is_none() {
             self.refuse_foreign_branch(&state.base_commit)?;
         }
-        let new_commit = self.publish_checkout_head(
+        let (new_commit, publication) = self.publish_checkout_head(
             next,
             expected.map(ToOwned::to_owned),
             &state.base_commit,
             &mut cache,
         )?;
         state.base_commit = Some(new_commit);
-        Ok(())
+        Ok(publication)
     }
 
     fn observe_head(&self) -> Result<HeadObservation> {
-        let head = self.local_stored_head()?;
+        self.ensure_checkout_healthy()?;
+        self.check_format()?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?;
+        let (format, head) = match state.base_commit.as_deref() {
+            Some(commit) => {
+                let git_dir = GitRepository::owned_work_tree(self.root()).git_dir();
+                (
+                    read_carrier_format_at(&git_dir, commit)?,
+                    read_carrier_file_at(&git_dir, commit, "HEAD", MAX_HEAD_BYTES)?,
+                )
+            }
+            None => (Bounded::Absent, Bounded::Absent),
+        };
+        check_storage_format(
+            &self.location,
+            match &format {
+                Bounded::Within(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            !matches!(&head, Bounded::Absent),
+        )?;
+        let head = StoredHead::from_bounded(head);
         Ok(HeadObservation {
             head_id: head.as_ref().and_then(StoredHead::head_id),
             head,
@@ -1645,6 +1997,7 @@ impl Storage for GitStorage {
         max_manifest_bytes: u64,
         max_candidates: usize,
     ) -> Result<Option<RecoveryHistory>> {
+        self.ensure_checkout_healthy()?;
         let commits = self.commit_history(max_commits)?;
         if commits.len() > max_commits {
             bail!(BudgetExhausted(
@@ -2296,6 +2649,141 @@ fn cache_git_output(cache: &Path, args: &[&str]) -> Result<std::process::Output>
         .output()?)
 }
 
+fn read_carrier_file_at(cache: &Path, commit: &str, name: &str, max_bytes: u64) -> Result<Bounded> {
+    let listing = cache_git_output(cache, &["ls-tree", "-z", commit, "--", name])?;
+    ensure_git_success(&listing, "list fetched carrier root files")?;
+    if listing.stdout.is_empty() {
+        return Ok(Bounded::Absent);
+    }
+    let entry = listing
+        .stdout
+        .strip_suffix(&[0])
+        .context("fetched carrier root file entry is not terminated")?;
+    let separator = entry
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .context("fetched carrier root file entry is malformed")?;
+    let (metadata, listed_name) = (&entry[..separator], &entry[separator + 1..]);
+    if listed_name != name.as_bytes() {
+        return Ok(Bounded::Absent);
+    }
+    let mut fields = metadata.split(|byte| byte.is_ascii_whitespace());
+    let mode = fields.next().context("carrier file mode is missing")?;
+    let kind = fields.next().context("carrier file type is missing")?;
+    let object_id = fields.next().context("carrier file object ID is missing")?;
+    if fields.next().is_some() {
+        bail!("fetched carrier root file entry has extra fields")
+    }
+    if kind != b"blob" || mode != b"100644" {
+        return Ok(Bounded::NotRegular);
+    }
+    let object_id =
+        std::str::from_utf8(object_id).context("carrier file object ID is not UTF-8")?;
+    let repo = GitRepository::owned_git_dir(cache);
+    let mut check = CatFile::batch_check(&repo)?;
+    let checked = check.request(object_id)?;
+    check.finish()?;
+    let (checked_id, size) = match checked {
+        BatchHeader::Missing => bail!("fetched carrier root file object is missing"),
+        BatchHeader::Object { kind, .. } if kind != GitObjectType::Blob => {
+            return Ok(Bounded::NotRegular);
+        }
+        BatchHeader::Object { id, size, .. } => (id, size),
+    };
+    if checked_id != object_id {
+        bail!("fetched carrier root file object ID changed while checking")
+    }
+    if size > max_bytes {
+        return Ok(Bounded::Oversized);
+    }
+
+    let mut cat = CatFile::batch(&repo)?;
+    let (id, kind, body_size) = match cat.request(object_id)? {
+        BatchHeader::Missing => bail!("fetched carrier root file object is missing"),
+        BatchHeader::Object { id, kind, size } => (id, kind, size),
+    };
+    if kind != GitObjectType::Blob {
+        return Ok(Bounded::NotRegular);
+    }
+    if id != checked_id || body_size != size {
+        bail!("fetched carrier root file object changed while reading")
+    }
+    let mut content = Vec::with_capacity(size as usize);
+    cat.body().take(size).read_to_end(&mut content)?;
+    cat.end_body()?;
+    cat.finish()?;
+    if content.len() as u64 != size {
+        bail!("fetched carrier root file size changed while reading")
+    }
+    Ok(Bounded::Within(content))
+}
+
+fn read_carrier_format_at(cache: &Path, commit: &str) -> Result<Bounded> {
+    let format = read_carrier_file_at(cache, commit, "FORMAT", MAX_STORAGE_FORMAT_BYTES)?;
+    if matches!(&format, Bounded::Oversized | Bounded::NotRegular) {
+        bail!("carrier FORMAT is not a small regular file")
+    }
+    Ok(format)
+}
+
+fn read_carrier_root_files_at(cache: &Path, commit: &str) -> Result<(Bounded, Bounded)> {
+    let format = read_carrier_format_at(cache, commit)?;
+    let head = read_carrier_file_at(cache, commit, "HEAD", MAX_HEAD_BYTES)?;
+    if matches!(&head, Bounded::Oversized | Bounded::NotRegular) {
+        bail!("carrier HEAD is not a small regular file")
+    }
+    Ok((format, head))
+}
+
+#[cfg(test)]
+fn check_carrier_format_at(cache: &Path, commit: &str, location: &str) -> Result<()> {
+    let (format, head) = read_carrier_root_files_at(cache, commit)?;
+    let format = match format {
+        Bounded::Absent => None,
+        Bounded::Within(bytes) => Some(bytes),
+        Bounded::Oversized => bail!("carrier FORMAT is not a small regular file"),
+        Bounded::NotRegular => bail!("carrier FORMAT is not a small regular file"),
+    };
+    if format.is_none()
+        && matches!(&head, Bounded::Absent)
+        && !matches!(
+            read_carrier_file_at(cache, commit, "e2ee/HEAD", MAX_HEAD_BYTES)?,
+            Bounded::Absent
+        )
+    {
+        bail!(Unsupported(format!(
+            "branch of {} holds format 4 storage; this git-remote-e2ee reads format {}",
+            redact_carrier_address(location),
+            crate::FORMAT_VERSION
+        )))
+    }
+    check_storage_format(
+        location,
+        format.as_deref(),
+        !matches!(head, Bounded::Absent),
+    )
+}
+
+#[cfg(test)]
+fn read_carrier_head_at(cache: &Path, commit: &str, location: &str) -> Result<Option<String>> {
+    check_carrier_format_at(cache, commit, location)?;
+    StoredHead::from_bounded(read_carrier_file_at(cache, commit, "HEAD", MAX_HEAD_BYTES)?)
+        .map(|head| head.parse())
+        .transpose()
+}
+
+#[cfg(test)]
+fn carrier_head_confirms_publication(
+    cache: &Path,
+    carrier_commit: &str,
+    candidate_manifest: &str,
+) -> Result<bool> {
+    Ok(
+        read_carrier_head_at(cache, carrier_commit, "carrier")?.as_deref()
+            == Some(candidate_manifest),
+    )
+}
+
 fn cache_transport_output(
     cache: &Path,
     args: &[&str],
@@ -2458,6 +2946,234 @@ mod tests {
         let diagnostic = format!("{error:#}");
         assert!(diagnostic.contains("host:[redacted]"), "{diagnostic}");
         assert!(!diagnostic.contains("private-token"));
+    }
+
+    #[test]
+    fn descendant_carrier_commit_with_old_head_does_not_confirm_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().join("worktree");
+        let carrier = directory.path().join("carrier.git");
+        fs::create_dir(&worktree).unwrap();
+        run_test_git(&worktree, &["init", "-q", "-b", "main"]);
+        run_test_git(&worktree, &["config", "user.name", "Publication Test"]);
+        run_test_git(
+            &worktree,
+            &["config", "user.email", "publication@example.invalid"],
+        );
+
+        let old_manifest = object_id(b"old authenticated manifest");
+        let candidate_manifest = object_id(b"candidate authenticated manifest");
+        fs::write(worktree.join("HEAD"), format!("{old_manifest}\n")).unwrap();
+        fs::write(worktree.join("FORMAT"), STORAGE_FORMAT).unwrap();
+        run_test_git(&worktree, &["add", "HEAD", "FORMAT"]);
+        run_test_git(&worktree, &["commit", "-q", "-m", "base"]);
+        fs::write(worktree.join("HEAD"), format!("{candidate_manifest}\n")).unwrap();
+        run_test_git(&worktree, &["commit", "-qam", "candidate publication"]);
+        let candidate_commit = run_test_git(&worktree, &["rev-parse", "HEAD"]);
+        fs::write(worktree.join("HEAD"), format!("{old_manifest}\n")).unwrap();
+        run_test_git(&worktree, &["commit", "-qam", "descendant with old head"]);
+        let latest_commit = run_test_git(&worktree, &["rev-parse", "HEAD"]);
+
+        let clone = std::process::Command::new("git")
+            .args(["clone", "--bare"])
+            .arg(&worktree)
+            .arg(&carrier)
+            .output()
+            .unwrap();
+        assert!(
+            clone.status.success(),
+            "git clone --bare: {}",
+            String::from_utf8_lossy(&clone.stderr)
+        );
+
+        assert!(
+            run_test_git(
+                &worktree,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    &candidate_commit,
+                    &latest_commit,
+                ],
+            )
+            .is_empty()
+        );
+        assert!(
+            carrier_head_confirms_publication(&carrier, &candidate_commit, &candidate_manifest)
+                .unwrap()
+        );
+        assert!(
+            !carrier_head_confirms_publication(&carrier, &latest_commit, &candidate_manifest)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn carrier_confirmation_requires_a_supported_format_in_fetched_state() {
+        for format in [None, Some(b"git-remote-e2ee storage 99\n".as_slice())] {
+            let directory = tempfile::tempdir().unwrap();
+            let worktree = directory.path().join("worktree");
+            let carrier = directory.path().join("carrier.git");
+            fs::create_dir(&worktree).unwrap();
+            run_test_git(&worktree, &["init", "-q", "-b", "main"]);
+            run_test_git(&worktree, &["config", "user.name", "Publication Test"]);
+            run_test_git(
+                &worktree,
+                &["config", "user.email", "publication@example.invalid"],
+            );
+            let candidate_manifest = object_id(b"candidate manifest");
+            fs::write(worktree.join("HEAD"), format!("{candidate_manifest}\n")).unwrap();
+            if let Some(format) = format {
+                fs::write(worktree.join("FORMAT"), format).unwrap();
+                run_test_git(&worktree, &["add", "HEAD", "FORMAT"]);
+            } else {
+                run_test_git(&worktree, &["add", "HEAD"]);
+            }
+            run_test_git(&worktree, &["commit", "-q", "-m", "carrier"]);
+            let commit = run_test_git(&worktree, &["rev-parse", "HEAD"]);
+            let clone = std::process::Command::new("git")
+                .args(["clone", "--bare"])
+                .arg(&worktree)
+                .arg(&carrier)
+                .output()
+                .unwrap();
+            assert!(
+                clone.status.success(),
+                "git clone --bare: {}",
+                String::from_utf8_lossy(&clone.stderr)
+            );
+
+            let result = carrier_head_confirms_publication(&carrier, &commit, &candidate_manifest);
+            assert!(result.is_err(), "unsupported carrier FORMAT confirmed HEAD");
+        }
+    }
+
+    #[test]
+    fn carrier_head_rejects_a_tag_object_in_the_tree() {
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().join("worktree");
+        let carrier = directory.path().join("carrier.git");
+        fs::create_dir(&worktree).unwrap();
+        run_test_git(&worktree, &["init", "-q", "-b", "main"]);
+        run_test_git(&worktree, &["config", "user.name", "Publication Test"]);
+        run_test_git(
+            &worktree,
+            &["config", "user.email", "publication@example.invalid"],
+        );
+
+        fs::write(worktree.join("FORMAT"), STORAGE_FORMAT).unwrap();
+        let format_blob = run_test_git(&worktree, &["hash-object", "-w", "FORMAT"]);
+        run_test_git(
+            &worktree,
+            &["tag", "-a", "format-tag", "-m", "tagged blob", &format_blob],
+        );
+        let tag_object = run_test_git(&worktree, &["rev-parse", "refs/tags/format-tag"]);
+        run_test_git(
+            &worktree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                &format_blob,
+                "FORMAT",
+            ],
+        );
+        run_test_git(
+            &worktree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                &tag_object,
+                "HEAD",
+            ],
+        );
+        let tree = run_test_git(&worktree, &["write-tree"]);
+        let commit = run_test_git(&worktree, &["commit-tree", &tree, "-m", "carrier"]);
+        run_test_git(&worktree, &["update-ref", "refs/heads/head-tag", &commit]);
+        let head_entry = run_test_git(&worktree, &["ls-tree", &commit, "--", "HEAD"]);
+        assert!(
+            head_entry.contains(" blob "),
+            "unexpected HEAD tree entry: {head_entry}"
+        );
+        let candidate_manifest = "a".repeat(64);
+        fs::write(worktree.join("HEAD"), format!("{candidate_manifest}\n")).unwrap();
+        let head_blob = run_test_git(&worktree, &["hash-object", "-w", "HEAD"]);
+        run_test_git(
+            &worktree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                &head_blob,
+                "HEAD",
+            ],
+        );
+        run_test_git(
+            &worktree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100755",
+                &format_blob,
+                "FORMAT",
+            ],
+        );
+        let format_tree = run_test_git(&worktree, &["write-tree"]);
+        let format_commit = run_test_git(
+            &worktree,
+            &["commit-tree", &format_tree, "-m", "executable format"],
+        );
+        run_test_git(
+            &worktree,
+            &["update-ref", "refs/heads/main", &format_commit],
+        );
+        run_test_git(
+            directory.path(),
+            &[
+                "clone",
+                "--bare",
+                worktree.to_str().unwrap(),
+                carrier.to_str().unwrap(),
+            ],
+        );
+
+        assert!(matches!(
+            read_carrier_file_at(&carrier, &commit, "HEAD", MAX_HEAD_BYTES).unwrap(),
+            Bounded::NotRegular
+        ));
+        assert!(
+            carrier_head_confirms_publication(&carrier, &commit, &candidate_manifest).is_err(),
+            "tree entry pointing at an annotated tag confirmed a carrier HEAD"
+        );
+        assert!(matches!(
+            read_carrier_file_at(&carrier, &format_commit, "FORMAT", MAX_STORAGE_FORMAT_BYTES)
+                .unwrap(),
+            Bounded::NotRegular
+        ));
+        assert!(
+            check_carrier_format_at(&carrier, &format_commit, "carrier").is_err(),
+            "executable FORMAT confirmed the fetched carrier commit"
+        );
+    }
+
+    fn run_test_git(repository: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
     struct PartialWriteSink {
@@ -2826,6 +3542,7 @@ mod tests {
             trusted_local: false,
             format_4_branch: false,
             state: Mutex::new(GitStorageState { base_commit: None }),
+            poisoned: AtomicBool::new(false),
             manifest_listings: Mutex::new(None),
             pack_listings: Mutex::new(None),
         };
@@ -2878,6 +3595,7 @@ mod tests {
             state: Mutex::new(GitStorageState {
                 base_commit: Some(commit.clone()),
             }),
+            poisoned: AtomicBool::new(false),
             manifest_listings: Mutex::new(None),
             pack_listings: Mutex::new(None),
         };

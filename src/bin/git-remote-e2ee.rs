@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use git_remote_e2ee::continuity::default_state_dir;
 use git_remote_e2ee::crypto::KeyFile;
+use git_remote_e2ee::error::PublicationUnknown;
 use git_remote_e2ee::git::ensure_sha1_inner_repository;
 use git_remote_e2ee::gitcmd::GitRepository;
 use git_remote_e2ee::repository::{
@@ -295,6 +296,12 @@ fn report_push_error(
 }
 
 fn push_status(error: &anyhow::Error) -> String {
+    if let Some(unknown) = error.downcast_ref::<PublicationUnknown>() {
+        return format!(
+            "publication outcome unknown; fetch to see whether {} was published",
+            unknown.manifest_id
+        );
+    }
     if let Some(rejection) = error.downcast_ref::<PushRejection>() {
         return rejection.git_status().to_owned();
     }

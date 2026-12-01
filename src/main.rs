@@ -6,6 +6,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use git_remote_e2ee::continuity::default_state_dir;
 use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
+use git_remote_e2ee::error::{
+    PublicationUnknown, PublishedContinuityFloorNotSaved, RevocationRecoveryNeeded,
+};
 use git_remote_e2ee::git::ensure_sha1_inner_repository;
 use git_remote_e2ee::gitcmd::GitRepository;
 use git_remote_e2ee::policy::{DeviceRoles, validate_device_label};
@@ -79,7 +82,12 @@ enum Command {
     Verify {
         target: String,
         #[arg(long)]
+        expect: Option<String>,
+        #[arg(long)]
         key: Option<PathBuf>,
+        /// Permit the manifest chain to exceed normal traversal limits
+        #[arg(long)]
+        force_full_check: bool,
     },
     /// Explicitly authenticate and import a complete history beyond normal traversal limits
     Bootstrap {
@@ -264,7 +272,21 @@ macro_rules! with_repository {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("Error: {}", safe_diagnostic(&format!("{error:?}")));
+        let message = error
+            .downcast_ref::<RevocationRecoveryNeeded>()
+            .map(ToString::to_string)
+            .or_else(|| {
+                error
+                    .downcast_ref::<PublishedContinuityFloorNotSaved>()
+                    .map(ToString::to_string)
+            })
+            .or_else(|| {
+                error
+                    .downcast_ref::<PublicationUnknown>()
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| safe_diagnostic(&format!("{error:?}")));
+        eprintln!("Error: {message}");
         std::process::exit(1);
     }
 }
@@ -384,14 +406,34 @@ fn run() -> Result<()> {
                 println!("added remote {}", safe_diagnostic(&name));
             }
         }
-        Command::Verify { target, key } => {
+        Command::Verify {
+            target,
+            expect,
+            key,
+            force_full_check,
+        } => {
             let local = GitRepository::from_environment()?;
             let target = Target::resolve(&target, key, local.as_ref())?;
             let checkout = checkout_for_target(local.as_ref(), &target)?;
-            let manifest = with_repository!(&target, |repository| match checkout {
-                Some(checkout) => repository.verify_ciphertext_in_checkout(checkout)?,
-                None => repository.verify_ciphertext()?,
-            });
+            let manifest =
+                with_repository!(&target, |repository| match (checkout, expect.as_deref(),) {
+                    (Some(checkout), Some(expected)) => {
+                        repository.verify_ciphertext_expect_in_checkout_with_full_check(
+                            checkout,
+                            expected,
+                            force_full_check,
+                        )?
+                    }
+                    (None, Some(expected)) => repository
+                        .verify_ciphertext_expect_with_full_check(expected, force_full_check)?,
+                    (Some(checkout), None) => repository
+                        .verify_ciphertext_in_checkout_with_full_check(
+                            checkout,
+                            force_full_check
+                        )?,
+                    (None, None) =>
+                        repository.verify_ciphertext_with_full_check(force_full_check)?,
+                });
             println!(
                 "verified generation {} ({} refs, {} packs)",
                 manifest.generation,
@@ -464,10 +506,11 @@ fn run() -> Result<()> {
             let local = GitRepository::from_environment()?;
             let target = Target::resolve(&target, key, local.as_ref())?;
             let checkout = checkout_for_target(local.as_ref(), &target)?;
-            let (manifest, policy) = with_repository!(&target, |repository| match checkout {
-                Some(checkout) => repository.revoke_device_in_checkout(checkout, &device_id)?,
-                None => repository.revoke_device(&device_id)?,
+            let result = with_repository!(&target, |repository| match checkout {
+                Some(checkout) => repository.revoke_device_in_checkout(checkout, &device_id),
+                None => repository.revoke_device(&device_id),
             });
+            let (manifest, policy) = result?;
             println!("revoked {device_id}; manifest {manifest}; policy {policy}");
         }
         Command::DeviceList { target, key } => {
@@ -606,6 +649,9 @@ fn format_recovery_report(report: &RecoveryReport) -> String {
             "continuity floor: unavailable; freshness and fork identity are unverified".to_owned(),
         );
     }
+    if let Some(reason) = &report.floor_not_advanced {
+        lines.push(format!("continuity floor not advanced: {reason}"));
+    }
     for candidate in &report.candidates {
         let outer = candidate
             .outer_commit
@@ -684,6 +730,7 @@ mod tests {
             conflict: false,
             freshness_unverified: true,
             blocked_reason: None,
+            floor_not_advanced: None,
         };
         let output = format_recovery_report(&report);
         assert!(output.contains("claimed signer (signature not verified): device-id"));
