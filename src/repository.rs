@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -25,7 +25,7 @@ use crate::manifest::{
     verify_manifest, wrap_predecessor_key,
 };
 use crate::policy::{DeviceRecord, DeviceRoles, PolicyState};
-use crate::storage::{HeadPublicationFailure, ObjectKind, Storage, StoredHead};
+use crate::storage::{HeadPublication, HeadPublicationFailure, ObjectKind, Storage, StoredHead};
 use crate::trace;
 use crate::url::safe_diagnostic;
 
@@ -237,11 +237,23 @@ struct PushPublication<'a> {
 
 struct CommittedManifest {
     id: String,
-    carrier_cache_update_error: Option<anyhow::Error>,
+    publication: HeadPublication,
 }
 
 fn warn_published_step(manifest_id: &str, failed_step: &str) {
-    eprintln!("e2ee: warning: published manifest {manifest_id}; {failed_step}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "e2ee: warning: published manifest {manifest_id}; {failed_step}"
+    );
+}
+
+fn warn_publication_bookkeeping(manifest_id: &str, publication: &HeadPublication) {
+    if publication.carrier_cache_update_error.is_some() {
+        warn_published_step(manifest_id, "carrier cache update failed");
+    }
+    if publication.directory_lock_release_error.is_some() {
+        warn_published_step(manifest_id, "directory storage lock release failed");
+    }
 }
 
 #[derive(Clone)]
@@ -617,9 +629,7 @@ impl<S: Storage> EncryptedRepository<S> {
                 return Err(InitializeError::PublicationUncertain(error));
             }
         };
-        if publication.carrier_cache_update_error.is_some() {
-            warn_published_step(&id, "carrier cache update failed");
-        }
+        warn_publication_bookkeeping(&id, &publication);
         floor
             .advance(ContinuityFloor::at(
                 &id,
@@ -715,7 +725,7 @@ impl<S: Storage> EncryptedRepository<S> {
         label: &str,
         roles: DeviceRoles,
     ) -> Result<(String, String)> {
-        self.change_policy(checkout, |current| {
+        self.change_policy(checkout, false, |current| {
             if current.policy.device(&public.device_id).is_some() {
                 bail!("device already exists in policy")
             }
@@ -747,7 +757,7 @@ impl<S: Storage> EncryptedRepository<S> {
         checkout: Option<&GitRepository>,
         device_id: &str,
     ) -> Result<(String, String)> {
-        self.change_policy(checkout, |current| {
+        self.change_policy(checkout, true, |current| {
             let mut devices = current.policy.body.devices.clone();
             let target = devices
                 .iter_mut()
@@ -780,6 +790,7 @@ impl<S: Storage> EncryptedRepository<S> {
     fn change_policy(
         &self,
         checkout_repo: Option<&GitRepository>,
+        floor_failure_is_error: bool,
         next_devices: impl FnOnce(&OpenedState) -> Result<Vec<DeviceRecord>>,
     ) -> Result<(String, String)> {
         let floor = self.lock_floor()?;
@@ -808,17 +819,19 @@ impl<S: Storage> EncryptedRepository<S> {
             next.clone(),
         )?;
         let manifest_id = committed.id;
-        if committed.carrier_cache_update_error.is_some() {
-            warn_published_step(&manifest_id, "carrier cache update failed");
-        }
+        warn_publication_bookkeeping(&manifest_id, &committed.publication);
         let floor_update = publication_failpoint("continuity-floor")
             .and_then(|()| floor.advance(ContinuityFloor::at(&manifest_id, &next, floor_policy)));
         if let Err(error) = floor_update {
-            return Err(PublishedContinuityFloorNotSaved {
-                manifest_id,
-                source: error,
+            if floor_failure_is_error {
+                return Err(PublishedContinuityFloorNotSaved {
+                    manifest_id,
+                    source: error,
+                }
+                .into());
             }
-            .into());
+            warn_published_step(&manifest_id, "continuity floor not saved");
+            return Ok((manifest_id, next_policy.id));
         }
         if let (Some(checkout), Some(progress)) = (&checkout, &mut progress) {
             let Some(floor_id) = progress
@@ -1058,9 +1071,7 @@ impl<S: Storage> EncryptedRepository<S> {
             next.clone(),
         )?;
         let next_id = committed.id;
-        if committed.carrier_cache_update_error.is_some() {
-            warn_published_step(&next_id, "carrier cache update failed");
-        }
+        warn_publication_bookkeeping(&next_id, &committed.publication);
         let floor_update = publication_failpoint("continuity-floor")
             .and_then(|()| floor.advance(ContinuityFloor::at(&next_id, &next, floor_policy)));
         if floor_update.is_err() {
@@ -1357,6 +1368,85 @@ impl<S: Storage> EncryptedRepository<S> {
         let floor = self.lock_floor()?;
         let (_checkout, _, chain) = self.checkout_chain_for(&floor, repo, false)?;
         self.verify_authenticated_ciphertext(&chain)
+    }
+
+    pub fn verify_ciphertext_expect(&self, expected_id: &str) -> Result<Manifest> {
+        self.verify_ciphertext_expect_inner(expected_id, None)
+    }
+
+    pub fn verify_ciphertext_expect_in_checkout(
+        &self,
+        repo: &GitRepository,
+        expected_id: &str,
+    ) -> Result<Manifest> {
+        self.verify_ciphertext_expect_inner(expected_id, Some(repo))
+    }
+
+    fn verify_ciphertext_expect_inner(
+        &self,
+        expected_id: &str,
+        repo: Option<&GitRepository>,
+    ) -> Result<Manifest> {
+        let floor = self.lock_floor()?;
+        let pinned = floor.read()?;
+        let checkout_state = if let Some(repo) = repo {
+            let checkout = self.open_checkout(repo)?;
+            let (progress, progress_exists) = checkout.read_with_presence()?;
+            if pinned.is_none() && progress_exists {
+                return Err(MissingContinuityFloor {
+                    path: floor.path().to_path_buf(),
+                }
+                .into());
+            }
+            validate_checkout_progress_floor(
+                pinned.as_ref(),
+                &checkout,
+                &progress,
+                progress_exists,
+            )?;
+            if let (Some(pinned), Some(binding)) = (&pinned, &progress.binding) {
+                validate_checkout_floor(pinned, binding)?;
+            }
+            Some((checkout, progress))
+        } else {
+            None
+        };
+
+        let chain = self.read_current_chain(pinned.as_ref(), true)?;
+        let chain = self.validate_current_chain(chain, pinned.as_ref(), true)?;
+        if let Some((_, progress)) = &checkout_state
+            && let Some(binding) = &progress.binding
+        {
+            self.validate_checkout_binding(&chain, binding)?;
+        }
+        if !chain.iter().any(|state| state.id == expected_id) {
+            bail!(
+                "expected manifest {} is not on the authenticated storage chain",
+                safe_diagnostic(expected_id)
+            )
+        }
+
+        let manifest = self.verify_authenticated_ciphertext(&chain)?;
+        let head = chain.first().context("manifest chain is empty")?;
+        floor.upgrade()?;
+        floor.advance(ContinuityFloor::at(
+            &head.id,
+            &head.manifest,
+            head.policy.to_bytes()?,
+        ))?;
+        if let Some((checkout, mut progress)) = checkout_state {
+            let accepted_floor = floor
+                .read()?
+                .context("authenticated checkout did not create its continuity floor")?;
+            progress.binding = Some(CheckoutBinding {
+                floor_id: accepted_floor.floor_id,
+                head_id: head.id.clone(),
+                generation: head.manifest.generation,
+                policy_generation: head.manifest.policy_generation,
+            });
+            checkout.write(progress)?;
+        }
+        Ok(manifest)
     }
 
     fn verify_authenticated_ciphertext(&self, chain: &[OpenedState]) -> Result<Manifest> {
@@ -2167,10 +2257,7 @@ impl<S: Storage> EncryptedRepository<S> {
             .storage
             .publish_head(previous.map(|state| state.id.as_str()), &id)
         {
-            Ok(publication) => Ok(CommittedManifest {
-                id,
-                carrier_cache_update_error: publication.carrier_cache_update_error,
-            }),
+            Ok(publication) => Ok(CommittedManifest { id, publication }),
             Err(HeadPublicationFailure::Rejected(error)) => Err(error),
             Err(HeadPublicationFailure::Unknown(source)) => Err(PublicationUnknown {
                 manifest_id: id,
