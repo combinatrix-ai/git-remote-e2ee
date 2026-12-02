@@ -2142,7 +2142,7 @@ fn storage_failure_in_a_helper_push_batch_publishes_none_of_its_refs() {
     );
     assert!(
         stderr.contains("git push carrier branch failed")
-            && !stderr.contains("carrier test hook refused the update"),
+            && stderr.contains("carrier test hook refused the update"),
         "{stderr}"
     );
 }

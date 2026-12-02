@@ -1742,7 +1742,11 @@ impl GitStorage {
                 AmbiguousPublication::new(
                     next,
                     expected.as_deref(),
-                    anyhow::anyhow!("git push carrier branch failed ({})", push.status),
+                    anyhow::anyhow!(
+                        "git push carrier branch failed ({}): {}",
+                        push.status,
+                        carrier_push_stderr_tail(&push.stderr, &self.remote)
+                    ),
                 ),
             ));
         }
@@ -2929,6 +2933,22 @@ fn git_command_with_object_directory_input(
     Ok(())
 }
 
+/// The last lines of the outer push's stderr, which name the host's reason
+/// (size limits, authentication, HTTP errors) a user needs to act on.
+fn carrier_push_stderr_tail(stderr: &[u8], remote: &str) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(4)..].join(" | ");
+    if tail.is_empty() {
+        return "no error output".to_owned();
+    }
+    safe_diagnostic_with_args(&tail, &[remote])
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2936,6 +2956,20 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn carrier_push_failure_names_the_hosts_reason_without_credentials() {
+        let remote = "https://user:secret-token@github.example/owner/repo.git";
+        let stderr = format!(
+            "Enumerating objects: 3\nerror: RPC failed; HTTP 400 curl 22\nfatal: unable to access '{remote}'\n\u{1b}[31mremote: size limit\n"
+        );
+        let tail = carrier_push_stderr_tail(stderr.as_bytes(), remote);
+        assert!(tail.contains("RPC failed; HTTP 400"), "{tail}");
+        assert!(tail.contains("size limit"), "{tail}");
+        assert!(!tail.contains("secret-token"), "{tail}");
+        assert!(!tail.contains('\u{1b}'), "{tail}");
+        assert_eq!(carrier_push_stderr_tail(b"", remote), "no error output");
+    }
     use crate::crypto::object_id;
 
     #[test]
