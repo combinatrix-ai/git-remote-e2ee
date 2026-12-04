@@ -13,11 +13,12 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::kem::XWingRejectNonContrib;
+use hpke::rand_core::SeedableRng;
 use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
+use ml_dsa::MlDsa65;
 use rand::RngCore;
 use rand::rngs::OsRng;
-use rand_09::{SeedableRng, rngs::StdRng};
 use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,23 +35,25 @@ const HPKE_INFO: &[u8] = concat!("git-remote-e2ee generation key v", format_vers
 const KEY_COMMITMENT_DOMAIN: &[u8] = domain!("generation key commitment");
 const SUBKEY_SALT: &[u8] = domain!("subkey derivation");
 const SYNTHETIC_NONCE_SALT: &[u8] = domain!("synthetic nonce");
-pub const HPKE_ENCAPSULATED_KEY_SIZE: usize = 32;
+pub const HPKE_ENCAPSULATED_KEY_SIZE: usize = 1120;
 pub const HPKE_CIPHERTEXT_SIZE: usize = 32 + 16;
 pub const PACK_STREAM_CHUNK_SIZE: usize = 1024 * 1024;
-const MAX_PUBLIC_DEVICE_FILE_BYTES: u64 = 4 * 1024;
+const MAX_PUBLIC_DEVICE_FILE_BYTES: u64 = 8 * 1024;
 const PACK_STREAM_NONCE_SIZE: usize = 19;
 const PACK_STREAM_TAG_SIZE: usize = 16;
 const PACK_STREAM_HEADER_SIZE: usize = PACK_STREAM_MAGIC.len() + 4 + PACK_STREAM_NONCE_SIZE;
 const VERIFIED_PACK_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 
-type HpkeKem = X25519HkdfSha256;
+type HpkeKem = XWingRejectNonContrib;
+pub(crate) const HYBRID_SIGNATURE_BYTES: usize = 64 + 3309;
+const SIGNING_PUBLIC_BYTES: usize = 32 + 1952;
+const SIGNATURE_SUITE: &[u8] = domain!("Ed25519+ML-DSA-65");
 type HpkeKdf = HkdfSha256;
 type HpkeAead = ChaCha20Poly1305;
 
 pub type SecretKey = Zeroizing<[u8; 32]>;
 type KeyJsonBuffer = Zeroizing<Vec<u8>>;
 type PrivateKeyByteBuffer = Zeroizing<Vec<u8>>;
-type SigningPrivateKeyBytes = Zeroizing<[u8; 32]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -82,44 +85,29 @@ pub struct KeyFile {
 
 impl KeyFile {
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let mut rng = StdRng::from_os_rng();
-        let (wrapping_private, wrapping_public) = HpkeKem::gen_keypair(&mut rng);
-        let signing_private_bytes: SigningPrivateKeyBytes = Zeroizing::new(signing_key.to_bytes());
-        let mut wrapping_private_bytes = PrivateKeyByteBuffer::new(vec![
-            0_u8;
-            <<HpkeKem as Kem>::PrivateKey as Serializable>::size()
-        ]);
-        wrapping_private.write_exact(wrapping_private_bytes.as_mut_slice());
-        let repository_root = repository_root_for_public_keys(
-            &signing_key.verifying_key().to_bytes(),
-            wrapping_public.to_bytes().as_slice(),
-        );
-        Self {
-            format_version: 3,
-            repository_root,
-            signing_private_key: BASE64.encode(signing_private_bytes.as_ref()),
-            wrapping_private_key: BASE64.encode(wrapping_private_bytes.as_slice()),
-        }
+        Self::generate_keys(None)
     }
 
     pub fn generate_for_repository(repository_root: String) -> Result<Self> {
         validate_root(&repository_root)?;
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let mut rng = StdRng::from_os_rng();
-        let (wrapping_private, _) = HpkeKem::gen_keypair(&mut rng);
-        let signing_private_bytes: SigningPrivateKeyBytes = Zeroizing::new(signing_key.to_bytes());
-        let mut wrapping_private_bytes = PrivateKeyByteBuffer::new(vec![
-            0_u8;
-            <<HpkeKem as Kem>::PrivateKey as Serializable>::size()
-        ]);
-        wrapping_private.write_exact(wrapping_private_bytes.as_mut_slice());
-        Ok(Self {
-            format_version: 3,
+        Ok(Self::generate_keys(Some(repository_root)))
+    }
+
+    fn generate_keys(root: Option<String>) -> Self {
+        let mut seeds = Zeroizing::new([0u8; 64]);
+        OsRng.fill_bytes(seeds.as_mut());
+        let (private, public) = HpkeKem::gen_keypair();
+        let wrapping_secret = Zeroizing::new(private.to_bytes());
+        let repository_root = root.unwrap_or_else(|| {
+            let (ed, pq) = signing_keys(&seeds);
+            repository_root_for_public_keys(&signing_public_bytes(&ed, &pq), &public.to_bytes())
+        });
+        Self {
+            format_version: 4,
             repository_root,
-            signing_private_key: BASE64.encode(signing_private_bytes.as_ref()),
-            wrapping_private_key: BASE64.encode(wrapping_private_bytes.as_slice()),
-        })
+            signing_private_key: BASE64.encode(seeds.as_ref()),
+            wrapping_private_key: BASE64.encode(wrapping_secret.as_slice()),
+        }
     }
 
     pub fn write_new(&self, path: &Path) -> Result<()> {
@@ -157,20 +145,21 @@ impl KeyFile {
         file.read_to_end(&mut bytes)
             .with_context(|| format!("read key file {}", path.display()))?;
         let key: Self = serde_json::from_slice(&bytes).context("parse key file")?;
-        if key.format_version != 3 {
+        if key.format_version != 4 {
             bail!(Unsupported(format!(
                 "unsupported key file format {}",
                 key.format_version
             )))
         }
         validate_root(&key.repository_root)?;
-        key.signing_key()?;
+        key.signing_keys()?;
         key.wrapping_private_key()?;
         Ok(key)
     }
 
     pub fn public_device(&self) -> Result<PublicDevice> {
-        let signing_public = self.signing_key()?.verifying_key().to_bytes();
+        let (ed, pq) = self.signing_keys()?;
+        let signing_public = signing_public_bytes(&ed, &pq);
         let wrapping_private = self.wrapping_private_key()?;
         let wrapping_public = HpkeKem::sk_to_pk(&wrapping_private).to_bytes();
         Ok(PublicDevice {
@@ -186,11 +175,15 @@ impl KeyFile {
     }
 
     pub fn sign_domain(&self, domain: &[u8], exact_bytes: &[u8]) -> Result<Vec<u8>> {
-        let digest = Sha256::digest(exact_bytes);
-        let mut message = Vec::with_capacity(domain.len() + digest.len());
-        message.extend_from_slice(domain);
-        message.extend_from_slice(&digest);
-        Ok(self.signing_key()?.sign(&message).to_bytes().to_vec())
+        let message = signature_message(domain, &self.device_id()?, exact_bytes);
+        let (ed, pq) = self.signing_keys()?;
+        let mut signature = ed.sign(&message).to_bytes().to_vec();
+        let second = pq
+            .expanded_key()
+            .sign_randomized(&message, b"", &mut getrandom::SysRng)
+            .map_err(|_| anyhow::anyhow!("ML-DSA signing failed"))?;
+        signature.extend_from_slice(&second.encode());
+        Ok(signature)
     }
 
     pub fn unwrap_generation_key(
@@ -199,42 +192,25 @@ impl KeyFile {
         ciphertext: &[u8],
         aad: &[u8],
     ) -> Result<SecretKey> {
-        let encapsulated = <HpkeKem as Kem>::EncappedKey::from_bytes(encapsulated_key)
-            .map_err(|_| anyhow::anyhow!("invalid HPKE encapsulated key"))?;
-        let private = self.wrapping_private_key()?;
-        let plaintext = Zeroizing::new(
-            hpke::single_shot_open::<HpkeAead, HpkeKdf, HpkeKem>(
-                &OpModeR::Base,
-                &private,
-                &encapsulated,
-                HPKE_INFO,
-                ciphertext,
-                aad,
-            )
-            .map_err(|_| anyhow::anyhow!("device is not able to unwrap the generation key"))?,
-        );
-        let key: SecretKey = Zeroizing::new(
-            plaintext
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid generation key length"))?,
-        );
-        Ok(key)
+        open_generation_key(
+            &self.wrapping_private_key()?,
+            encapsulated_key,
+            ciphertext,
+            aad,
+        )
     }
 
-    fn signing_key(&self) -> Result<SigningKey> {
-        let encoded_bytes: PrivateKeyByteBuffer =
-            Zeroizing::new(BASE64.decode(&self.signing_private_key)?);
-        let bytes: SigningPrivateKeyBytes = Zeroizing::new(
-            encoded_bytes
+    fn signing_keys(&self) -> Result<(SigningKey, ml_dsa::SigningKey<MlDsa65>)> {
+        let bytes = Zeroizing::new(BASE64.decode(&self.signing_private_key)?);
+        Ok(signing_keys(
+            bytes
                 .as_slice()
                 .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid signing key length"))?,
-        );
-        Ok(SigningKey::from_bytes(&bytes))
+                .context("invalid hybrid signing key length")?,
+        ))
     }
 
-    fn wrapping_private_key(&self) -> Result<<HpkeKem as Kem>::PrivateKey> {
+    pub(crate) fn wrapping_private_key(&self) -> Result<<HpkeKem as Kem>::PrivateKey> {
         let bytes: PrivateKeyByteBuffer =
             Zeroizing::new(BASE64.decode(&self.wrapping_private_key)?);
         <HpkeKem as Kem>::PrivateKey::from_bytes(bytes.as_slice())
@@ -278,25 +254,79 @@ impl PublicDevice {
     }
 }
 
+pub(crate) fn open_generation_key(
+    private: &<HpkeKem as Kem>::PrivateKey,
+    encapsulated_key: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<SecretKey> {
+    let encapsulated = <HpkeKem as Kem>::EncappedKey::from_bytes(encapsulated_key)
+        .map_err(|_| anyhow::anyhow!("invalid HPKE encapsulated key"))?;
+    let plaintext = Zeroizing::new(
+        hpke::single_shot_open::<HpkeAead, HpkeKdf, HpkeKem>(
+            &OpModeR::Base,
+            private,
+            &encapsulated,
+            HPKE_INFO,
+            ciphertext,
+            aad,
+        )
+        .map_err(|_| anyhow::anyhow!("device is not able to unwrap the generation key"))?,
+    );
+    let key: SecretKey = Zeroizing::new(
+        plaintext
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid generation key length"))?,
+    );
+    Ok(key)
+}
+
+fn signing_keys(seeds: &[u8; 64]) -> (SigningKey, ml_dsa::SigningKey<MlDsa65>) {
+    let (ed, pq) = seeds.split_at(32);
+    let ed = SigningKey::from_bytes(ed.try_into().expect("32-byte Ed25519 seed"));
+    let pq = ml_dsa::SigningKey::from_seed(pq.try_into().expect("32-byte ML-DSA seed"));
+    (ed, pq)
+}
+
+fn signing_public_bytes(ed: &SigningKey, pq: &ml_dsa::SigningKey<MlDsa65>) -> Vec<u8> {
+    let mut bytes = ed.verifying_key().to_bytes().to_vec();
+    bytes.extend_from_slice(&pq.as_ref().encode());
+    bytes
+}
+
+fn signature_message(domain: &[u8], signer_id: &str, exact_bytes: &[u8]) -> Vec<u8> {
+    [
+        SIGNATURE_SUITE,
+        domain,
+        signer_id.as_bytes(),
+        &Sha256::digest(exact_bytes),
+    ]
+    .concat()
+}
+
 pub fn verify_domain(
-    public_key: &str,
+    signer: &PublicDevice,
     domain: &[u8],
     exact_bytes: &[u8],
     signature: &[u8],
 ) -> Result<()> {
-    let public_bytes: [u8; 32] = BASE64
-        .decode(public_key)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid Ed25519 public key length"))?;
-    let public = VerifyingKey::from_bytes(&public_bytes)?;
-    let signature = Signature::from_slice(signature).context("invalid Ed25519 signature")?;
-    let digest = Sha256::digest(exact_bytes);
-    let mut message = Vec::with_capacity(domain.len() + digest.len());
-    message.extend_from_slice(domain);
-    message.extend_from_slice(&digest);
-    public
-        .verify_strict(&message, &signature)
-        .context("signature verification failed")
+    if signature.len() != HYBRID_SIGNATURE_BYTES {
+        bail!("invalid hybrid signature length");
+    }
+    let bytes = decode_signing_public(&signer.signing_public_key)?;
+    let ed = VerifyingKey::from_bytes(bytes[..32].try_into()?)?;
+    let pq = ml_dsa::VerifyingKey::<MlDsa65>::decode(bytes[32..].try_into()?);
+    let (first, second) = signature.split_at(64);
+    let message = signature_message(domain, &signer.device_id, exact_bytes);
+    ed.verify_strict(&message, &Signature::from_slice(first)?)
+        .context("Ed25519 signature verification failed")?;
+    let second = ml_dsa::Signature::try_from(second)
+        .map_err(|_| anyhow::anyhow!("invalid ML-DSA signature"))?;
+    if !pq.verify_with_context(&message, b"", &second) {
+        bail!("ML-DSA signature verification failed")
+    }
+    Ok(())
 }
 
 pub fn random_seed() -> [u8; 32] {
@@ -311,11 +341,9 @@ pub fn wrap_generation_key_with_seed(
     aad: &[u8],
     seed: &[u8; 32],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let public_bytes = BASE64.decode(public_key)?;
-    let public = <HpkeKem as Kem>::PublicKey::from_bytes(&public_bytes)
-        .map_err(|_| anyhow::anyhow!("invalid HPKE public key"))?;
+    let public = decode_wrapping_public(public_key)?;
     let mut rng = ChaCha20Rng::from_seed(*seed);
-    let (encapsulated, ciphertext) = hpke::single_shot_seal::<HpkeAead, HpkeKdf, HpkeKem, _>(
+    let (encapsulated, ciphertext) = hpke::single_shot_seal_with_rng::<HpkeAead, HpkeKdf, HpkeKem>(
         &OpModeS::Base,
         &public,
         HPKE_INFO,
@@ -328,13 +356,13 @@ pub fn wrap_generation_key_with_seed(
 }
 
 /// Builds a padding envelope that is a genuine HPKE seal of a random key to a
-/// throwaway recipient, so its encapsulated key is a real X25519 public key and
+/// throwaway recipient, so its encapsulated key is a real X-Wing ciphertext and
 /// storage cannot tell it apart from an envelope addressed to a device.
 pub fn dummy_generation_envelope() -> Result<(Vec<u8>, Vec<u8>)> {
     let mut rng = ChaCha20Rng::from_seed(random_seed());
-    let (_, public) = HpkeKem::gen_keypair(&mut rng);
+    let (_, public) = HpkeKem::gen_keypair();
     let key = random_key();
-    let (encapsulated, ciphertext) = hpke::single_shot_seal::<HpkeAead, HpkeKdf, HpkeKem, _>(
+    let (encapsulated, ciphertext) = hpke::single_shot_seal_with_rng::<HpkeAead, HpkeKdf, HpkeKem>(
         &OpModeS::Base,
         &public,
         HPKE_INFO,
@@ -809,18 +837,36 @@ pub fn object_id(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub fn decode_public_key(value: &str) -> Result<[u8; 32]> {
-    BASE64
-        .decode(value)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid public key length"))
+fn decode_signing_public(value: &str) -> Result<Vec<u8>> {
+    let bytes = BASE64.decode(value)?;
+    if bytes.len() != SIGNING_PUBLIC_BYTES {
+        bail!("invalid hybrid signing public key length")
+    }
+    Ok(bytes)
+}
+
+fn decode_wrapping_public(value: &str) -> Result<<HpkeKem as Kem>::PublicKey> {
+    let bytes = BASE64.decode(value)?;
+    let public = <HpkeKem as Kem>::PublicKey::from_bytes(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid X-Wing public key"))?;
+    let x: [u8; 32] = bytes[1184..].try_into()?;
+    let mut modulus = [0xff; 32];
+    modulus[0] = 0xed;
+    modulus[31] = 0x7f;
+    if x.iter().rev().ge(modulus.iter().rev()) || x25519_dalek::x25519([0x42; 32], x) == [0; 32] {
+        bail!("invalid X-Wing X25519 component")
+    }
+    Ok(public)
 }
 
 pub fn validate_public_device(device: &PublicDevice) -> Result<()> {
     validate_root(&device.repository_root)?;
-    let signing = decode_public_key(&device.signing_public_key)?;
-    let wrapping = decode_public_key(&device.wrapping_public_key)?;
-    if device.device_id != device_id_for_public_keys(&signing, &wrapping) {
+    let signing = decode_signing_public(&device.signing_public_key)?;
+    if VerifyingKey::from_bytes(signing[..32].try_into()?)?.is_weak() {
+        bail!("weak Ed25519 public key")
+    }
+    let wrapping = decode_wrapping_public(&device.wrapping_public_key)?;
+    if device.device_id != device_id_for_public_keys(&signing, &wrapping.to_bytes()) {
         bail!("device id does not match its public keys")
     }
     Ok(())
@@ -828,14 +874,14 @@ pub fn validate_public_device(device: &PublicDevice) -> Result<()> {
 
 pub fn repository_root_for_device(device: &PublicDevice) -> Result<String> {
     Ok(repository_root_for_public_keys(
-        &decode_public_key(&device.signing_public_key)?,
-        &decode_public_key(&device.wrapping_public_key)?,
+        &decode_signing_public(&device.signing_public_key)?,
+        &decode_wrapping_public(&device.wrapping_public_key)?.to_bytes(),
     ))
 }
 
 fn repository_root_for_public_keys(signing: &[u8], wrapping: &[u8]) -> String {
     let mut identity = Vec::with_capacity(32 + signing.len() + wrapping.len());
-    identity.extend_from_slice(b"git-remote-e2ee repository root v2\0");
+    identity.extend_from_slice(domain!("repository root"));
     identity.extend_from_slice(signing);
     identity.extend_from_slice(wrapping);
     hex::encode(Sha256::digest(identity))
@@ -843,7 +889,7 @@ fn repository_root_for_public_keys(signing: &[u8], wrapping: &[u8]) -> String {
 
 fn device_id_for_public_keys(signing: &[u8], wrapping: &[u8]) -> String {
     let mut identity = Vec::with_capacity(32 + signing.len() + wrapping.len());
-    identity.extend_from_slice(b"git-remote-e2ee device id v3\0");
+    identity.extend_from_slice(domain!("device id"));
     identity.extend_from_slice(signing);
     identity.extend_from_slice(wrapping);
     hex::encode(Sha256::digest(identity))
@@ -879,7 +925,7 @@ mod tests {
         bytes.push(b' ');
         fs::write(&path, &bytes).unwrap();
         let error = PublicDevice::read(&path).unwrap_err();
-        assert!(format!("{error:#}").contains("exceeds 4096 bytes"));
+        assert!(format!("{error:#}").contains("exceeds 8192 bytes"));
 
         #[cfg(unix)]
         {
@@ -902,15 +948,15 @@ mod tests {
     }
 
     #[test]
-    fn dummy_envelopes_look_like_real_x25519_encapsulations() {
-        // A real X25519 public key never sets the top bit of its last byte.
+    fn dummy_envelopes_have_the_xwing_wire_shape() {
+        // A real X-Wing ciphertext never sets the top bit of its last byte.
         // Uniformly random padding would set it about half the time, letting
         // storage count real readers.
         for _ in 0..256 {
             let (encapsulated, ciphertext) = dummy_generation_envelope().unwrap();
             assert_eq!(encapsulated.len(), HPKE_ENCAPSULATED_KEY_SIZE);
             assert_eq!(ciphertext.len(), HPKE_CIPHERTEXT_SIZE);
-            assert_eq!(encapsulated[31] & 0x80, 0);
+            assert_eq!(encapsulated[HPKE_ENCAPSULATED_KEY_SIZE - 1] & 0x80, 0);
         }
     }
     use super::*;
@@ -921,11 +967,10 @@ mod tests {
 
         assert_zeroize_on_drop::<KeyJsonBuffer>();
         assert_zeroize_on_drop::<PrivateKeyByteBuffer>();
-        assert_zeroize_on_drop::<SigningPrivateKeyBytes>();
 
         let key = KeyFile::generate();
         {
-            let _signing_key = key.signing_key().unwrap();
+            let _signing_key = key.signing_keys().unwrap();
             let _wrapping_key = key.wrapping_private_key().unwrap();
         }
 
@@ -934,15 +979,15 @@ mod tests {
         assert!(key.write_new(&error_path).is_err());
 
         let malformed_signing = KeyFile {
-            format_version: 3,
+            format_version: 4,
             repository_root: key.repository_root.clone(),
             signing_private_key: BASE64.encode([0_u8; 31]),
             wrapping_private_key: key.wrapping_private_key.clone(),
         };
-        assert!(malformed_signing.signing_key().is_err());
+        assert!(malformed_signing.signing_keys().is_err());
 
         let malformed_wrapping = KeyFile {
-            format_version: 3,
+            format_version: 4,
             repository_root: key.repository_root.clone(),
             signing_private_key: key.signing_private_key.clone(),
             wrapping_private_key: BASE64.encode([0_u8; 31]),
@@ -951,7 +996,24 @@ mod tests {
     }
 
     #[test]
-    fn key_v3_roundtrips_after_hardening() {
+    fn old_key_files_are_rejected_before_key_use() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut key = KeyFile::generate();
+        key.format_version = 3;
+        key.signing_private_key = BASE64.encode([0; 32]);
+        let path = temporary.path().join("old.key.json");
+        key.write_new(&path).unwrap();
+        assert!(
+            KeyFile::read(&path)
+                .err()
+                .unwrap()
+                .downcast_ref::<Unsupported>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn key_v4_roundtrips_after_hardening() {
         let temporary = tempfile::tempdir().unwrap();
         let key = KeyFile::generate();
         let path = temporary.path().join("repository.key.json");
@@ -959,11 +1021,11 @@ mod tests {
 
         let serialized: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(serialized["format_version"], 3);
+        assert_eq!(serialized["format_version"], 4);
         assert_eq!(serialized.as_object().unwrap().len(), 4);
 
         let restored = KeyFile::read(&path).unwrap();
-        assert_eq!(restored.format_version, 3);
+        assert_eq!(restored.format_version, 4);
         assert_eq!(restored.repository_root, key.repository_root);
         assert_eq!(restored.signing_private_key, key.signing_private_key);
         assert_eq!(restored.wrapping_private_key, key.wrapping_private_key);
@@ -971,6 +1033,82 @@ mod tests {
             restored.public_device().unwrap(),
             key.public_device().unwrap()
         );
+    }
+
+    #[test]
+    fn hybrid_policy_signature_matches_independent_circl_vector() {
+        let key = KeyFile {
+            format_version: 4,
+            repository_root: "ab".repeat(32),
+            signing_private_key: BASE64.encode([[4u8; 32], [5u8; 32]].concat()),
+            wrapping_private_key: BASE64.encode([1u8; 32]),
+        };
+        let signature = BASE64
+            .decode(include_str!("../tests/vectors/v9-policy-signature.b64").trim())
+            .unwrap();
+        verify_domain(
+            &key.public_device().unwrap(),
+            domain!("policy"),
+            b"vector-policy",
+            &signature,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn xwing_wrap_matches_independent_circl_vector() {
+        // CIRCL v1.6.5 X-Wing and RFC 9180 Base, independently evaluated in Go.
+        let sk = <HpkeKem as Kem>::PrivateKey::from_bytes(&[1; 32]).unwrap();
+        let pk = HpkeKem::sk_to_pk(&sk).to_bytes();
+        assert_eq!(
+            object_id(&pk),
+            "f37b99b2db732a7df55f61fa442606133b1aeea462df9f8225fb5c82674523db"
+        );
+        let (enc, ct) =
+            wrap_generation_key_with_seed(&BASE64.encode(pk), &[3; 32], b"v9-vector", &[2; 32])
+                .unwrap();
+        assert_eq!(
+            object_id(&enc),
+            "eff16c160cf1bf19625a5b3b63849a340b0488450bfbdf3d2c172ec7917e463e"
+        );
+        assert_eq!(
+            hex::encode(ct),
+            "0ea08798c5dcd4576b24622123d740b374594b5fea5418ea19a2cdf4ba92c92a4baaee7d2371bc4e2837381c8124b54a"
+        );
+    }
+
+    #[test]
+    fn signatures_require_both_components_and_bind_device_and_purpose() {
+        let key = KeyFile::generate();
+        let mut signer = key.public_device().unwrap();
+        let domain = domain!("manifest");
+        let sig = key.sign_domain(domain, b"state").unwrap();
+        verify_domain(&signer, domain, b"state", &sig).unwrap();
+        for index in [0, 64] {
+            let mut wrong = sig.clone();
+            wrong[index] ^= 1;
+            assert!(verify_domain(&signer, domain, b"state", &wrong).is_err());
+        }
+        for partial in [&sig[..64], &sig[64..]] {
+            assert!(verify_domain(&signer, domain, b"state", partial).is_err());
+        }
+        assert!(verify_domain(&signer, domain!("policy"), b"state", &sig).is_err());
+        signer.device_id = "0".repeat(64);
+        assert!(verify_domain(&signer, domain, b"state", &sig).is_err());
+    }
+
+    #[test]
+    fn enrollment_rejects_invalid_hybrid_components() {
+        let device = KeyFile::generate().public_device().unwrap();
+        let valid = BASE64.decode(&device.wrapping_public_key).unwrap();
+        for x in [[0u8; 32], [0xff; 32]] {
+            let mut bytes = valid.clone();
+            bytes[1184..].copy_from_slice(&x);
+            assert!(decode_wrapping_public(&BASE64.encode(bytes)).is_err());
+        }
+        let mut bad_modulus = valid;
+        bad_modulus[..3].fill(0xff);
+        assert!(decode_wrapping_public(&BASE64.encode(bad_modulus)).is_err());
     }
 
     fn pack_bytes(size: usize) -> Vec<u8> {

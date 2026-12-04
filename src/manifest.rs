@@ -16,9 +16,9 @@ use crate::crypto::{
 use crate::error::{ForeignRepository, NotActiveReader, Unsupported};
 use crate::policy::{PolicyState, decode_policy_region, encode_policy_region};
 
-pub const MAX_GENERATION_ENVELOPES: usize = 4096;
+pub const MAX_GENERATION_ENVELOPES: usize = crate::policy::MAX_DEVICE_RECORDS;
 const MIN_GENERATION_ENVELOPES: usize = 4;
-const SEALED_HEADER_REGION_BASE_BYTES: usize = 512;
+const SEALED_HEADER_REGION_BASE_BYTES: usize = 5120;
 const SEALED_HEADER_REGION_BYTES_PER_READER: usize = 256;
 const REGION_LENGTH_PREFIX_BYTES: usize = 4;
 const SYMMETRIC_ENVELOPE_OVERHEAD: usize = 48;
@@ -174,6 +174,7 @@ pub struct ManifestHeader {
     pub generation: u64,
     pub previous: Option<String>,
     pub key_commitment: String,
+    #[serde(deserialize_with = "crate::policy::read_device_slots")]
     pub generation_key_envelopes: Vec<GenerationKeyEnvelope>,
     pub body_digest: String,
     pub sealed_header_digest: String,
@@ -187,6 +188,7 @@ struct SealedHeaderContent {
     signer_device_id: String,
     authorization: ManifestAuthorization,
     total_pack_count: u64,
+    #[serde(deserialize_with = "crate::policy::read_device_slots")]
     envelope_audit: Vec<EnvelopeAuditEntry>,
 }
 
@@ -415,6 +417,13 @@ pub fn unwrap_generation_key(header: &ManifestHeader, key: &KeyFile) -> Result<S
     }
     validate_public_header(header)?;
     let device_id = key.device_id()?;
+    let private = key.wrapping_private_key()?;
+    let aad = generation_key_aad(
+        &header.repository_root,
+        header.generation,
+        &device_id,
+        &header.key_commitment,
+    );
     for envelope in &header.generation_key_envelopes {
         let Ok(encapsulated_key) = BASE64.decode(&envelope.encapsulated_key) else {
             continue;
@@ -422,13 +431,8 @@ pub fn unwrap_generation_key(header: &ManifestHeader, key: &KeyFile) -> Result<S
         let Ok(ciphertext) = BASE64.decode(&envelope.ciphertext) else {
             continue;
         };
-        let aad = generation_key_aad(
-            &header.repository_root,
-            header.generation,
-            &device_id,
-            &header.key_commitment,
-        );
-        if let Ok(generation_key) = key.unwrap_generation_key(&encapsulated_key, &ciphertext, &aad)
+        if let Ok(generation_key) =
+            crate::crypto::open_generation_key(&private, &encapsulated_key, &ciphertext, &aad)
             && verify_key_commitment(&generation_key, &header.key_commitment).is_ok()
         {
             return Ok(generation_key);
@@ -446,6 +450,12 @@ pub fn open_manifest(encrypted: &[u8], generation_key: &[u8; 32]) -> Result<Open
         serde_json::from_slice(&exact_header).context("parse manifest header")?;
     validate_public_header(&header)?;
     verify_key_commitment(generation_key, &header.key_commitment)?;
+    let region_len = sealed_header_region_length(header.generation_key_envelopes.len())?;
+    if envelope.sealed_header_ciphertext.len()
+        != base64_encoded_len(region_len + SYMMETRIC_ENVELOPE_OVERHEAD)?
+    {
+        bail!("sealed manifest header has an incorrect padded length")
+    }
     let sealed_header_ciphertext = BASE64
         .decode(envelope.sealed_header_ciphertext)
         .context("decode sealed manifest header")?;
@@ -507,6 +517,9 @@ pub fn open_manifest(encrypted: &[u8], generation_key: &[u8; 32]) -> Result<Open
     let introduced_policy = body
         .introduced_policy
         .map(|encoded| {
+            if encoded.len() > base64_encoded_len(crate::policy::MAX_POLICY_REGION_BYTES)? {
+                bail!("encoded policy region exceeds maximum device history");
+            }
             let region = BASE64
                 .decode(encoded)
                 .context("decode introduced policy region")?;
@@ -621,7 +634,7 @@ pub fn verify_manifest(
         }
     };
     verify_domain(
-        &authorizing.public.signing_public_key,
+        &authorizing.public,
         MANIFEST_SIGNATURE_DOMAIN,
         &manifest_signed_bytes(
             &opened.exact_header,
@@ -1069,7 +1082,7 @@ fn future_revocation_manifest_upper_bound(
     let future_content_bytes = serde_json::to_vec(&future_content)?;
     let future_sealed_header = SealedHeaderEnvelope {
         content: BASE64.encode(future_content_bytes),
-        signature: BASE64.encode([0_u8; 64]),
+        signature: BASE64.encode([0_u8; crate::crypto::HYBRID_SIGNATURE_BYTES]),
     };
     let future_sealed_header_len = serde_json::to_vec(&future_sealed_header)?.len();
     let sealed_region_len = sealed_header_region_length(reader_bucket)?;
@@ -1361,7 +1374,7 @@ mod tests {
 
         // Same signed content, re-encrypted under a fresh nonce.
         envelope.sealed_header_ciphertext =
-            BASE64.encode(seal_with_key(&sealed_key, &sealed_bytes, &header_bytes).unwrap());
+            BASE64.encode(seal_with_key(&sealed_key, &sealed_region, &header_bytes).unwrap());
         let re_encrypted = serde_json::to_vec(&envelope).unwrap();
         assert_ne!(re_encrypted, signed);
         let error = format!(

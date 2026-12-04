@@ -136,7 +136,7 @@ fn mutate_sealed_region(
 }
 
 fn body_aad(root: &str, generation: u64) -> Vec<u8> {
-    let mut aad = b"git-remote-e2ee manifest body v8\0".to_vec();
+    let mut aad = b"git-remote-e2ee manifest body v9\0".to_vec();
     aad.extend_from_slice(&(root.len() as u32).to_le_bytes());
     aad.extend_from_slice(root.as_bytes());
     aad.extend_from_slice(&generation.to_le_bytes());
@@ -279,7 +279,7 @@ fn noncanonical_padding_is_rejected() {
             )
             .unwrap()
             .len(),
-        512 + 256 * 4 + 48
+        5120 + 256 * 4 + 48
     );
 
     let nonzero_padding = mutate_sealed_region(&encrypted, &generation_key, |region| {
@@ -341,7 +341,7 @@ fn worst_case_header_fits_bucket() {
     let owner_label = format!("o0{}", r##"\""##.repeat(31));
     let (genesis, _) = PolicyState::genesis(&owner, &owner_label).unwrap();
     let mut records = genesis.body.devices.clone();
-    for index in 1..4096 {
+    for index in 1..1024 {
         let device = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
         let label = format!("{index:04}{}", r##"\""##.repeat(30));
         records.push(DeviceRecord {
@@ -351,6 +351,16 @@ fn worst_case_header_fits_bucket() {
             revoked_at: None,
         });
     }
+    let mut overflow = records.clone();
+    let mut retired = overflow[0].clone();
+    retired.revoked_at = Some(1);
+    overflow.push(retired);
+    assert!(
+        PolicyState::successor(&genesis, overflow, &owner)
+            .unwrap_err()
+            .to_string()
+            .contains("1024")
+    );
     let (mut policy, bytes) = PolicyState::successor(&genesis, records, &owner).unwrap();
     assert!(
         policy
@@ -382,16 +392,16 @@ fn worst_case_header_fits_bucket() {
         )
         .unwrap()
         .len();
-    assert_eq!(sealed_len, 512 + 256 * 4096 + 48);
+    assert_eq!(sealed_len, 5120 + 256 * 1024 + 48);
     assert!(encrypted.len() < 16 * 1024 * 1024);
 }
 
 #[test]
-fn v7_storage_is_refused_as_unsupported() {
+fn v8_storage_is_refused_as_unsupported() {
     let temporary = tempfile::tempdir().unwrap();
     let storage_path = temporary.path().join("remote");
     fs::create_dir_all(&storage_path).unwrap();
-    fs::write(storage_path.join("FORMAT"), b"git-remote-e2ee storage 7\n").unwrap();
+    fs::write(storage_path.join("FORMAT"), b"git-remote-e2ee storage 8\n").unwrap();
     let repository = EncryptedRepository::new(
         FilesystemStorage::new(&storage_path),
         KeyFile::generate(),

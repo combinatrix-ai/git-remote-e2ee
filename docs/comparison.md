@@ -41,7 +41,7 @@ of selected files inside an otherwise normal repository. **Encrypted remotes**,
 | No external dependencies | △¹⁵ | ×¹⁶ | ○ |
 | Tags and remote branch deletion | ○ | ○ | ○ |
 | Mature, stable format | ○ | ○ | × |
-| Cryptography | AES-256-CTR, HMAC-SHA1 SIV | OpenPGP (GnuPG) | XChaCha20-Poly1305, HPKE (X25519), Ed25519 |
+| Cryptography | AES-256-CTR, HMAC-SHA1 SIV | OpenPGP (GnuPG) | XChaCha20-Poly1305, HPKE (X-Wing), Ed25519 + ML-DSA-65 |
 
 ○ supported · △ with caveats · × not supported
 

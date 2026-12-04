@@ -1092,7 +1092,17 @@ fn publish_signed_main_target(remote: &Path, key: &KeyFile, main_target: &str) {
         .to_owned();
     let manifest_bytes = read_stored_object(remote, "manifests", &head);
     let header = peek_manifest_header(&manifest_bytes).unwrap();
-    let (policy, _) = PolicyState::genesis(key, "owner").unwrap();
+    // The hedged policy signature makes a second signing of genesis a different object.
+    let mut at = head.clone();
+    let policy = loop {
+        let bytes = read_stored_object(remote, "manifests", &at);
+        let key = unwrap_generation_key(&peek_manifest_header(&bytes).unwrap(), key).unwrap();
+        let opened = open_manifest(&bytes, &key).unwrap();
+        if let Some(policy) = &opened.manifest().introduced_policy {
+            break PolicyState::parse(policy).unwrap();
+        }
+        at = opened.manifest().previous.clone().unwrap();
+    };
     policy.validate_genesis(&key.repository_root).unwrap();
     let current_key = unwrap_generation_key(&header, key).unwrap();
     let current = open_manifest(&manifest_bytes, &current_key).unwrap();
@@ -2842,7 +2852,7 @@ fn relative_dotdot_storage_follows_the_filesystem() {
 }
 
 #[test]
-fn directory_root_holds_exactly_the_v8_layout() {
+fn directory_root_holds_exactly_the_v9_layout() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
     let remote_path = temporary.path().join("remote");
@@ -2875,7 +2885,7 @@ fn directory_root_holds_exactly_the_v8_layout() {
     assert_eq!(names, ["FORMAT", "HEAD", "README.md", "manifests", "packs"]);
     assert_eq!(
         fs::read(remote_path.join("FORMAT")).unwrap(),
-        b"git-remote-e2ee storage 8\n"
+        b"git-remote-e2ee storage 9\n"
     );
     let readme = fs::read_to_string(remote_path.join("README.md")).unwrap();
     assert!(readme.starts_with("# Encrypted Git repository\n\nThis directory holds"));
@@ -2913,11 +2923,11 @@ fn directory_format_mismatch_names_the_found_format() {
         )
         .unwrap();
 
-    fs::write(remote_path.join("FORMAT"), "git-remote-e2ee storage 9\n").unwrap();
+    fs::write(remote_path.join("FORMAT"), "git-remote-e2ee storage 10\n").unwrap();
     let error = format!("{:#}", encrypted.verify_ciphertext().unwrap_err());
     assert!(
         error.contains(&format!(
-            "storage at {} uses format 9; this git-remote-e2ee reads format 8",
+            "storage at {} uses format 10; this git-remote-e2ee reads format 9",
             remote_path.display()
         )),
         "{error}"
@@ -2927,7 +2937,7 @@ fn directory_format_mismatch_names_the_found_format() {
     fs::remove_file(remote_path.join("FORMAT")).unwrap();
     let error = format!("{:#}", encrypted.verify_ciphertext().unwrap_err());
     assert!(
-        error.contains("uses format 5 or earlier; this git-remote-e2ee reads format 8"),
+        error.contains("uses format 5 or earlier; this git-remote-e2ee reads format 9"),
         "{error}"
     );
 }
