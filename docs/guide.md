@@ -303,6 +303,37 @@ instead of repairing the old one in place:
 Commit IDs and history are preserved. Changes that existed only in the broken
 storage and on no healthy clone are lost.
 
+## Moving from v8 to v9
+
+1. Keep both binaries separately. Stop writes to v8 and run the v8
+   `git-e2ee verify origin` from a trusted checkout. Keep an independent
+   backup. Inventory every branch and tag, including remote-tracking branches
+   that have no local branch. Materialize the intended refs in a clean local
+   repository and record their object IDs before publication.
+2. With the v9 binaries on PATH, run `git-e2ee init --name pq <new-storage-url>`
+   from that repository. Use an empty storage destination. This creates a fresh
+   owner key and root. Confirm the new root out of band.
+3. Push the intended branches and tags to `pq`, then run `git-e2ee verify pq`.
+   Each participating device, including recovery administrators, generates a
+   new key for the new root. Verify the device ID on a separate channel, add
+   just the intended roles, and test the recovery key before cutover.
+4. Clone with a newly authorized device and compare the full branch/tag
+   names and object IDs to the inventory. Run `git fsck --full` and verify
+   the encrypted history. Only then direct writers to the new storage.
+   A ref changed on v8 after the inventory must be reconciled before cutover.
+
+The Git history is preserved; the encrypted generation chain, authorization
+history and local continuity anchor start at the new root. Previously collected
+v8 ciphertext retains its original protection. Each new device consumes one
+of 1,024 lifetime records even if later revoked. After exhausting the slots,
+move to a fresh root. The 16 MiB manifest limit includes refs and reserved
+space for revocation. Ordinary discovery retains its 64 MiB budget; use the
+explicit full bootstrap when a long gap exceeds it. At 1,024 active readers,
+an ordinary manifest already costs about 2.54 MB before refs and packs, so
+roughly 26 such generations exhaust 64 MiB. At five readers (eight padded
+slots) the corresponding size is about 28 KB. Policy transitions consume
+more bytes, and refs reduce the available space for other metadata.
+
 ## Limits today
 
 - Pushes support branches under `refs/heads/*` and tags under `refs/tags/*`;

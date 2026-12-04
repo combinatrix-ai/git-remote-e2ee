@@ -25,10 +25,11 @@
 
 > [!WARNING]
 > This is a developer preview that has not had an independent security review.
-> Within a `0.1.x` series, the storage, floor, and key formats stay readable and
+> Within the `0.2.x` series, the storage, floor, and key formats stay readable and
 > writable; a release that changes them bumps the minor version and ships a
 > tested migration procedure first. Do not use it as your only copy of anything:
 > keep an independent copy of every repository and every key.
+> v9 uses hybrid post-quantum key delivery and signatures. [Migrate v8 using a verified checkout and a fresh root](docs/guide.md#moving-from-v8-to-v9).
 
 ## Why end-to-end encryption?
 

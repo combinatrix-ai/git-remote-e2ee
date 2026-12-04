@@ -59,9 +59,15 @@ It does **not** prevent:
   Within the same `P` and `Q` buckets and with the same Git-side content,
   ciphertext length does not reveal the exact reader count or whether a policy
   transition added or revoked a device. Bucket crossings, policy-change timing,
-  and host access logs remain observable. Format 8 does not change metadata
-  already exposed by format 7 history;
-- future quantum attacks: key exchange uses X25519.
+  and host access logs remain observable. earlier published history retains its original metadata exposure;
+- later decryption of previously collected v8 envelopes if X25519 is broken;
+- forgery of application-level Git commit signatures made outside the helper.
+
+v9 uses X-Wing for key delivery and requires both Ed25519 and ML-DSA-65 for
+repository authorization. A unique object ID for an already signed state
+depends on both signatures resisting transformation into another valid signature.
+The overall protocol makes no NIST category 3 claim: its commitments,
+identifiers, and the hash of the signed bytes use SHA-256.
 
 Concurrent pushes cannot silently overwrite each other as long as the storage
 honors compare-and-swap, as a Git host's fast-forward check or the directory

@@ -1,6 +1,6 @@
 # Design
 
-This document summarizes the implemented v8 architecture. [`spec.md`](spec.md)
+This document summarizes the implemented v9 architecture. [`spec.md`](spec.md)
 defines the protocol invariants and security claims in detail.
 
 ## Goal
@@ -50,8 +50,8 @@ log; there are no separate `policies/` objects.
 
 ## Cryptography
 
-- Ed25519 exact-byte signatures
-- X25519/HKDF-SHA-256/ChaCha20-Poly1305 HPKE generation-key envelopes
+- Ed25519 + ML-DSA-65 exact-byte signatures
+- X-Wing/HKDF-SHA-256/ChaCha20-Poly1305 HPKE generation-key envelopes
 - HKDF-SHA-256 domain-separated object subkeys
 - XChaCha20-Poly1305 authenticated encryption, using the STREAM construction
   for Git packs
@@ -61,16 +61,16 @@ The plaintext header contains only format version, repository root, generation,
 previous manifest ID, generation-key commitment, anonymous padded envelopes,
 and the digests of the encrypted body and sealed-header content. The
 K_t-encrypted sealed header contains policy ID and generation, signer device
-ID, transition type, cumulative pack count, envelope audit, and Ed25519
+ID, transition type, cumulative pack count, envelope audit, and Ed25519 + ML-DSA-65
 signature. The signature covers the exact plaintext header bytes, the sealed
 header content without the signature, and the encrypted body digest.
 
 Each envelope hides its recipient ID. Publishers pad the envelope list to the
 next power of two with a minimum of four, sort by encapsulated-key bytes, and
-make each dummy a genuine HPKE seal of a random key to a throwaway X25519
+make each dummy a genuine HPKE seal of a random key to a throwaway X-Wing
 recipient, so its encapsulated key is a real curve point. A device trial
 decrypts only the head list; predecessor links provide older keys. Every
-verifier uses each audited seed with `rand_chacha` 0.9.0 `ChaCha20Rng` to
+verifier uses the v9 ChaCha20 encapsulation coins from each audited seed to
 re-seal K_t and check byte equality, then requires exactly one real envelope
 for each active reader in the encrypted policy.
 
@@ -80,7 +80,7 @@ zeroized on drop where practical and never written to continuity state.
 
 ## Policy and roles
 
-Each repository has per-device Ed25519 signing and HPKE recipient keys. Policy
+Each repository has per-device Ed25519 + ML-DSA-65 signing and HPKE recipient keys. Policy
 roles are independent, with two liveness constraints:
 
 - a writer must also be a reader;
@@ -352,7 +352,7 @@ switch their remote URL.
 Storage does not see device public keys, roles, or the exact membership list.
 Format v4 exposed them for a structural reason: envelopes carried a recipient
 device ID so a device could find its own, and verifiers compared that ID set
-with a plaintext policy. Format 8 hides the exact active-reader count and
+with a plaintext policy. The padded format hides the exact active-reader count and
 historical-device count inside padded buckets, similar to the recipient
 privacy provided by `gpg --throw-keyids` in git-remote-gcrypt.
 
@@ -361,9 +361,9 @@ privacy provided by `gpg --throw-keyids` in git-remote-gcrypt.
 1. **Anonymous, padded envelopes.** The plaintext header carries a list of
    HPKE envelopes with no recipient ID. The list is padded with dummy
    envelopes to the next power of two, with a minimum of four. A dummy is a
-   genuine HPKE seal of a random key to a throwaway X25519 recipient, so it is
+   genuine HPKE seal of a random key to a throwaway X-Wing recipient, so it is
    indistinguishable from a real envelope without the recipient private key.
-   Uniformly random bytes would not do: a real encapsulated key is an X25519
+   Uniformly random bytes would not do: a real encapsulation ends with an X25519
    public key whose top bit is always clear.
    The list is sorted by encapsulated-key bytes, so position carries no
    identity across generations. The HPKE AAD still binds the repository root,
@@ -373,14 +373,14 @@ privacy provided by `gpg --throw-keyids` in git-remote-gcrypt.
    each envelope of the newest manifest until one opens and the result matches
    `C_t`. Older generation keys come from the backward link chain, so
    only the head generation costs trial decryption: O(padded reader count)
-   X25519 operations per fetch, not per generation. The list length is capped
-   (4096) to bound work on malicious input. If nothing opens, the client
+   X-Wing opens per fetch, not per generation. The list length is capped
+   (1024) to bound work on malicious input. If nothing opens, the client
    reports that this device is not an active reader of the current generation:
    it was revoked, was never added, or its envelope is malformed.
 3. **Sealed header.** Everything that identifies devices stays out of the
    plaintext header and inside a sealed header, encrypted under a `K_t`-derived
    subkey: policy ID and policy generation, signer device ID, transition type,
-   cumulative pack count, the envelope audit (item 5), and the Ed25519
+   cumulative pack count, the envelope audit (item 5), and the Ed25519 + ML-DSA-65
    signature. The signature covers the plaintext header bytes, the sealed
    header content without the signature, and the encrypted body digest. The
    plaintext header keeps only the format version, repository root,
@@ -414,13 +414,11 @@ The padded reader bucket `P`, the historical-device bucket `Q`, object sizes,
 upload timing, generation count, pack presence, total growth, and the opaque
 repository root. Bucket crossings, policy-change timing, pack presence, and
 host access logs remain observable. Device public keys and IDs, roles, signer
-identity, and exact policy contents stay encrypted. Format 8 does not change
-metadata already exposed by format 7 history.
+identity, and exact policy contents stay encrypted. Earlier format histories retain their original protections.
 
 ### Costs and limits
 
-- Format break: v8 does not read v7 or earlier repositories and ships no
-  migration, which is acceptable for a prototype.
+- Format break: v9 requires a new root. See [migration from v8](guide.md#moving-from-v8-to-v9).
 - For four or more active readers, padding adds fewer than 2x envelope metadata;
   one to three readers use the four-entry minimum.
 - A device that cannot open any envelope cannot tell revocation from

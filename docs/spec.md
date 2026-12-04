@@ -1,8 +1,8 @@
 # Protocol specification
 
 > [!WARNING]
-> This document specifies the experimental v8 format implemented by the current
-> prototype. It does not read v7 or earlier repositories (section 14.2). Keep
+> This document specifies the experimental v9 format implemented by the current
+> prototype. It does not read v8 or earlier repositories (section 14.2). Keep
 > an independent plaintext copy and every device key.
 
 ## 1. Requirements
@@ -50,31 +50,46 @@ prevent an authorized reader from exporting plaintext.
 - **Padded reader count**: the number of envelopes after padding to the next
   power of two, with a minimum of four.
 - **Repository root**: the stable identity derived from the genesis owner's
-  Ed25519 and HPKE public keys.
+  hybrid signing and X-Wing public keys.
 - **Device ID**: a domain-separated digest of one device's two public keys.
 
 ## 3. Cryptographic construction
 
-The v8 format uses:
+The v9 format uses:
 
-- Ed25519 signatures;
-- X25519/HKDF-SHA-256/ChaCha20-Poly1305 HPKE Base mode;
+- Ed25519 and ML-DSA-65 signatures (both required);
+- X-Wing (ML-KEM-768 and X25519)/HKDF-SHA-256/ChaCha20-Poly1305 HPKE Base mode;
 - HKDF-SHA-256 for object subkeys, including a distinct sealed-header subkey;
 - XChaCha20-Poly1305 for manifest and predecessor-link encryption;
 - XChaCha20-Poly1305 STREAM with a big-endian 32-bit counter for packs;
 - SHA-256 for content IDs and generation-key commitments.
 
-Every format marker carries the one format number, 8. The domain strings are
-`git-remote-e2ee subkey derivation v8\0`,
-`git-remote-e2ee generation key commitment v8\0`,
-`git-remote-e2ee manifest v8\0`, `git-remote-e2ee policy v8\0`,
-`git-remote-e2ee generation envelope v8\0`,
-`git-remote-e2ee manifest body v8\0`,
-`git-remote-e2ee predecessor link v8\0`, `git-remote-e2ee pack v8\0`, and
-`git-remote-e2ee pack stream v8\0`.
-`sign_domain` signs `domain || SHA-256(exact_bytes)` with Ed25519. Symmetric
+Every format marker carries the one format number, 9. The domain strings are
+`git-remote-e2ee subkey derivation v9\0`,
+`git-remote-e2ee generation key commitment v9\0`,
+`git-remote-e2ee manifest v9\0`, `git-remote-e2ee policy v9\0`,
+`git-remote-e2ee generation envelope v9\0`,
+`git-remote-e2ee manifest body v9\0`,
+`git-remote-e2ee predecessor link v9\0`, `git-remote-e2ee pack v9\0`, and
+`git-remote-e2ee pack stream v9\0`.
+A signing public key concatenates the 32-byte Ed25519 and 1,952-byte ML-DSA-65
+public keys. Key file v4 encodes two independent 32-byte signing seeds in the
+same order and a separate 32-byte X-Wing private key. Root and device ID are
+lowercase hex SHA-256 of their respective domains (`repository root` or
+`device id` in the v9 convention), the signing public key and the 1,216-byte
+X-Wing public key. Received keys must have canonical lengths. Reject weak Ed25519
+keys, invalid ML-KEM public keys and noncanonical or low-order X25519 components.
+
+Both algorithms sign `suite || domain || signer_device_id_ascii || SHA-256(exact_bytes)`,
+where suite is `git-remote-e2ee Ed25519+ML-DSA-65 v9\0`. Use pure ML-DSA-65 with
+empty context and fresh signing randomness. The signature is Ed25519 (64 bytes)
+followed by ML-DSA-65 (3,309 bytes). Check its exact length and require both
+verifications, using strict Ed25519 verification. Signatures stay encrypted.
+The SHA-256 identifiers and digests retain their own collision-security limits.
+
+Symmetric
 XChaCha20-Poly1305 envelopes are encoded as
-`E2EES08\0 || nonce_24 || ciphertext`. Subkey kind values are
+`E2EES09\0 || nonce_24 || ciphertext`. Subkey kind values are
 `manifest-body=1`, `pack=2`, `predecessor-link=3`, `sealed-header=4`, and
 `sealed-header-nonce=5`.
 
@@ -88,7 +103,7 @@ The publisher derives distinct subkeys using an injective, fixed-width context:
 ```text
 HKDF-SHA-256(
   input_key = K_t,
-  salt = "git-remote-e2ee subkey derivation v8\0",
+  salt = "git-remote-e2ee subkey derivation v9\0",
   info = repository_root || generation_u64_le || kind_u8 || ordinal_u64_le
 )
 ```
@@ -101,7 +116,7 @@ random 24-byte nonce. The sealed-header envelope carries a derived one:
 ```text
 HKDF-SHA-256(
   input_key = sealed-header-nonce subkey,
-  salt = "git-remote-e2ee synthetic nonce v8\0",
+  salt = "git-remote-e2ee synthetic nonce v9\0",
   info = SHA-256(aad_length_u64_le || aad || plaintext)
 )[0..24]
 ```
@@ -123,18 +138,21 @@ pack-stream header. Sealed-header AAD is the exact plaintext header bytes.
 The signed manifest header contains the full, untruncated commitment:
 
 ```text
-C_t = SHA-256("git-remote-e2ee generation key commitment v8\0" || K_t)
+C_t = SHA-256("git-remote-e2ee generation key commitment v9\0" || K_t)
 ```
 
 Generation envelopes use HPKE Base mode with info
-`git-remote-e2ee generation key v8`. Their AAD binds the repository root,
+`git-remote-e2ee generation key v9`. Their AAD binds the repository root,
 format version, generation, `C_t`, and recipient device ID. The recipient ID
 and AAD are not transmitted. AAD encoding is the envelope domain string,
 then a little-endian `u32` length and bytes for repository root, format version
 as little-endian `u32`, generation as little-endian `u64`, then a length and
 bytes for the ASCII `C_t` and ASCII recipient device ID. Each real envelope uses an independent random
-32-byte seed to initialize `rand_chacha` 0.9.0 `ChaCha20Rng`; this seeded RNG is
-passed to HPKE 0.13 `single_shot_seal`. The seed is recorded only in the sealed
+32-byte seed as a ChaCha20 key. Take the first 64 keystream bytes with zero
+nonce and counter, using the first 32 as ML-KEM encapsulation randomness and
+the rest as the X25519 ephemeral secret. Use HPKE Base with KEM 0x647a,
+KDF 0x0001 and AEAD 0x0003. Reject non-contributory X25519 decapsulation.
+The encapsulation is 1,120 bytes; the sealed generation key is 48 bytes. The seed is recorded only in the sealed
 header audit. Commitments are compared in constant time before the corresponding
 key is used for AEAD decryption. XChaCha20-Poly1305 itself is not treated as
 key-committing.
@@ -176,7 +194,7 @@ stored bytes:
 packs/<hash>         encrypted incremental Git packs
 manifests/<hash>     plaintext discovery header plus encrypted sealed header and body
 HEAD                 opaque newest-manifest ID
-FORMAT               "git-remote-e2ee storage 8\n", the storage layout version
+FORMAT               "git-remote-e2ee storage 9\n", the storage layout version
 README.md            plaintext notice, written once at initialization
 ```
 
@@ -186,7 +204,7 @@ that creates the genesis `HEAD`. Every operation that reads storage state
 checks `FORMAT` first: no `HEAD` and no `FORMAT` means uninitialized; a
 `HEAD` without `FORMAT`, or any other `FORMAT` content, fails with
 `storage at <location> uses format <found or "5 or earlier">; this
-git-remote-e2ee reads format 8`. `FORMAT` is unauthenticated and only selects
+git-remote-e2ee reads format 9`. `FORMAT` is unauthenticated and only selects
 that message; authenticity comes from the signed manifests.
 
 On a Git carrier, `HEAD` and `FORMAT` MUST each be regular files with tree mode
@@ -217,7 +235,7 @@ encrypted.
 
 A policy contains:
 
-- format version 8, repository root, generation, and previous policy ID;
+- format version 9, repository root, generation, and previous policy ID;
 - administrator threshold and signature array;
 - immutable historical device records with public keys, a label, roles, and
   optional revocation generation.
@@ -265,23 +283,23 @@ distinct parent administrators under the parent's threshold.
 
 The plaintext header contains only:
 
-- format version 8, repository root, generation, and exact previous manifest
+- format version 9, repository root, generation, and exact previous manifest
   ID;
 - `C_t`;
 - the generation-envelope list, with no recipient IDs;
 - the SHA-256 digest of the encrypted body;
 - the SHA-256 digest of the sealed-header content without its signature.
 
-The envelope list length MUST be a power of two from 4 through 4096. Publishers
+The envelope list length MUST be a power of two from 4 through 1024. Publishers
 wrap `K_t` once for each active reader, add indistinguishable dummy entries
 (each a genuine HPKE Base-mode seal of a fresh random 32-byte key, under a
-random AAD, to a freshly generated throwaway X25519 recipient; uniformly random
-bytes MUST NOT be used because a real encapsulated key is an X25519 public key
-with its top bit clear) until the list
+random AAD, to a freshly generated throwaway X-Wing recipient; uniformly random
+bytes MUST NOT be used because the X25519 suffix of a real X-Wing encapsulation
+has its top bit clear) until the list
 reaches the next power of two, with a minimum of four, then sort by raw
 encapsulated-key bytes. Encapsulated keys and ciphertexts MUST have their
 protocol-defined lengths. Duplicate or non-increasing encapsulated keys are
-invalid. If padding would exceed 4096 entries, publication fails.
+invalid. If padding would exceed 1024 entries, publication fails.
 
 A reader tries its private key against each envelope in the current head until
 HPKE opens a 32-byte key matching `C_t`. This is the only trial-decryption pass;
@@ -293,7 +311,7 @@ The decrypted sealed region is `u32_le(len) || canonical JSON || zero padding`.
 The canonical JSON is the sealed header envelope containing the signed content
 and signature. Before encryption, the publisher prefixes its exact bytes with
 their length and pads the result with zeros. The plaintext region is exactly
-`512 + 256 * P` bytes, where `P` is the padded envelope count in the public
+`5120 + 256 * P` bytes, where `P` is the padded envelope count in the public
 header. Readers check canonical JSON on the extracted bytes, after validating
 the declared length, total region length, and zero padding. The deterministic
 nonce covers the complete padded region, including its length prefix and
@@ -318,8 +336,7 @@ bucket length, the declared content length, zero padding, and canonical signed
 content encoding. A malformed length or any nonzero padding byte is invalid.
 
 After opening its own envelope, every verifier MUST validate the complete
-sealed audit. For each real entry it initializes `rand_chacha` 0.9.0
-`ChaCha20Rng` from the 32-byte seed, deterministically seals `K_t` to that
+sealed audit. For each real entry it repeats the section 3 encapsulation from the 32-byte seed and seals `K_t` to that
 device's HPKE public key using the envelope AAD, and requires byte equality
 with the corresponding stored envelope. Real audit device IDs MUST equal the
 policy's active-reader set exactly: no missing, duplicate, extra, or revoked
@@ -341,7 +358,7 @@ The body contains:
 - a separate padded policy region when this manifest introduces a policy.
 
 For a policy region, let `Q = max(4, next_power_of_two(total device records))`,
-counting revoked records. The region is exactly `512 + 1024 * Q` bytes and
+counting revoked records. A root supports at most 1,024 historical records, including revoked devices. The region is exactly `5120 + 6656 * Q` bytes and
 contains `u32_le(actual_len) || exact signed policy bytes || zero padding`.
 Ordinary content manifests MUST NOT carry a policy region. A publisher MUST
 reject a policy region whose signed policy bytes do not fit. Readers MUST
@@ -382,7 +399,7 @@ historical descriptors, avoiding quadratic cumulative-inventory metadata.
 Each pack is encoded as:
 
 ```text
-"E2EEPK8\0" || chunk_size_u32_le || nonce_prefix_19 || segments...
+"E2EEPK9\0" || chunk_size_u32_le || nonce_prefix_19 || segments...
 ```
 
 `chunk_size` MUST equal 1,048,576 bytes. Every non-final plaintext segment is
@@ -735,7 +752,7 @@ also carries the signed policy history in a region sized to its padded bucket
   and the exact policy remain encrypted. Format 8 does not change metadata
   already exposed by format 7 history.
 - Storage can delete, freeze, or deny service.
-- One signed state has one manifest ID for storage and for readers. Its
+- One signed state has one manifest ID for storage and for readers. This property requires that neither signature can be transformed into a second valid encoding by readers. Its
   signer can still sign the same state again and obtain a second ID, which is
   one of the forks an authorized writer can always author.
 - Writers can author destructive Git history; force remains explicit.
@@ -746,8 +763,7 @@ also carries the signed policy history in a region sized to its padded bucket
 ### 14.1 Guarantees that hold across formats
 
 Every later format MUST keep the following, so that a client of one format
-stops cleanly on storage of another and a repository can move forward without
-new device keys:
+stops cleanly on storage of another and the requirements for new identities are explicit:
 
 - `FORMAT` stays a small regular file at the storage root (the directory, or
   the root of the carrier branch) containing `git-remote-e2ee storage <N>\n`.
@@ -760,36 +776,24 @@ new device keys:
 - Every domain-separation string and ciphertext magic carries the format
   number, so material of one format never authenticates or decrypts as
   another.
-- The key file format and the derivation of the repository root and device
-  IDs from public keys do not change with the storage format. A format that
-  must change them is a separate key migration and MUST say so.
+- v9 changes both the private key format and the root/device ID derivation.
+  The v9 identity domains are specified in section 3. A later version must
+  either preserve these exact identity domains and encodings, or document a
+  new key migration.
 
-### 14.2 Format 7 history
+### 14.2 Moving a v8 repository to v9
 
-Format 8 does not read format 7 manifests, policies, or storage. A format 7
-client likewise stops on format 8 storage as unsupported. This change does not
-rewrite, remove, or change the metadata exposed by format 7 history already
-published. Moving plaintext repository content to format 8 requires a new
-repository root and fresh format 8 history; cross-format continuity is not
-provided.
+This is a key migration as well as a storage migration. Old clients must stop
+at the v9 marker. v9 refuses v8 storage and format-3 keys. Use the procedure
+in [the operator guide](guide.md#moving-from-v8-to-v9). The new genesis records
+a new owner, trust anchor and policy history. Re-encrypting content cannot
+protect copies already collected from v8 or restore confidentiality to an old reader.
 
 ### 14.3 Earlier formats
 
-Format 8 does not read format 6 or earlier repositories and ships no migration.
-Format 6 was a development format that differs from format 7 only in sealing
-the sealed header under a random nonce; format 7 and format 6 clients stop on
-format 8 storage at `FORMAT`. A format 4 carrier keeps its storage under
-`e2ee/` on branch `git-remote-e2ee`; a format 8 client that finds that branch
-beside an absent selected branch, or that layout on the selected branch,
-reports format 4 storage and refuses to initialize beside it. Moving such a
-repository means stopping every client, publishing the plaintext history from
-a trusted checkout into a new format 8 storage, re-adding the devices, and
-deleting the format 4 branch. Device key files are format 3 in both, but a
-key file being readable does not carry the root's continuity across storages.
-Creating a second genesis for an existing root is refused on any machine whose
-floor already pins that root; a machine without that floor cannot detect that
-an earlier genesis exists. Independent storage therefore takes a new owner key
-and a new root.
+All earlier storage versions are unsupported. A format-4 carrier used the
+`e2ee/` directory on a separate branch; the helper still detects this layout
+and refuses to initialize over it. Independent storage requires a new root.
 
 ### 14.4 Planned extensions
 
