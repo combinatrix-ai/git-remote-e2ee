@@ -1,6 +1,6 @@
 [package]
 name = "git-remote-e2ee"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "End-to-end encrypted Git remote helper for untrusted storage"
@@ -24,14 +24,16 @@ base64 = "0.22"
 aead-stream = "0.6"
 chacha20poly1305 = "0.11"
 clap = { version = "4.5", features = ["derive"] }
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = "3.0"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+x25519-dalek = "3"
 fs2 = "0.4"
 hex = "0.4"
-hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "x25519", "chacha", "hkdfsha2", "getrandom"] }
 hkdf = "0.12"
 rand = "0.8"
-rand_09 = { package = "rand", version = "0.9", features = ["os_rng", "std_rng"], default-features = false }
-rand_chacha = "0.9"
+rand_chacha = "=0.10.0"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = { version = "0.10", features = ["asm"] }

@@ -14,8 +14,11 @@ use crate::error::Unsupported;
 use crate::url::is_control_or_invisible;
 
 const POLICY_SIGNATURE_DOMAIN: &[u8] = domain!("policy");
-const POLICY_REGION_BASE_BYTES: usize = 512;
-const POLICY_REGION_BYTES_PER_RECORD: usize = 1024;
+pub const MAX_DEVICE_RECORDS: usize = 1024;
+const POLICY_REGION_BASE_BYTES: usize = 5120;
+const POLICY_REGION_BYTES_PER_RECORD: usize = 6656;
+pub(crate) const MAX_POLICY_REGION_BYTES: usize =
+    POLICY_REGION_BASE_BYTES + MAX_DEVICE_RECORDS * POLICY_REGION_BYTES_PER_RECORD;
 const REGION_LENGTH_PREFIX_BYTES: usize = 4;
 const MAX_U64_DECIMAL_DIGITS: usize = 20;
 const JSON_NULL_BYTES: usize = 4;
@@ -82,6 +85,7 @@ pub struct PolicyBody {
     pub generation: u64,
     pub previous: Option<String>,
     pub admin_threshold: u32,
+    #[serde(deserialize_with = "read_device_slots")]
     pub devices: Vec<DeviceRecord>,
 }
 
@@ -363,7 +367,7 @@ impl PolicyState {
             })
             .context("policy was not signed by an active parent administrator")?;
         verify_domain(
-            &signer.public.signing_public_key,
+            &signer.public,
             POLICY_SIGNATURE_DOMAIN,
             &self.exact_body,
             &BASE64.decode(&signature.signature)?,
@@ -402,6 +406,9 @@ pub(crate) fn encode_policy_region(bytes: &[u8], selected_policy: &PolicyState) 
 }
 
 pub(crate) fn decode_policy_region(region: &[u8]) -> Result<Vec<u8>> {
+    if region.len() > MAX_POLICY_REGION_BYTES {
+        bail!("policy region exceeds maximum device history")
+    }
     if region.len() < REGION_LENGTH_PREFIX_BYTES {
         bail!("policy region is shorter than its length prefix")
     }
@@ -444,6 +451,9 @@ fn pad_policy_region(bytes: &[u8], record_count: usize) -> Result<Vec<u8>> {
 }
 
 fn policy_region_length(record_count: usize) -> Result<usize> {
+    if record_count > MAX_DEVICE_RECORDS {
+        bail!("device history exceeds {MAX_DEVICE_RECORDS} records");
+    }
     let bucket = record_count
         .checked_next_power_of_two()
         .context("device history count is too large")?
@@ -478,7 +488,42 @@ pub fn validate_device_label(label: &str) -> Result<()> {
     Ok(())
 }
 
+/// The unauthenticated header and decrypted policy share the same slot limit.
+/// Applying it while parsing avoids allocating one record per untrusted JSON item.
+pub(crate) fn read_device_slots<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Slots<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Slots<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_DEVICE_RECORDS} device slots")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut slots = Vec::new();
+            while slots.len() < MAX_DEVICE_RECORDS {
+                match seq.next_element()? {
+                    Some(slot) => slots.push(slot),
+                    None => return Ok(slots),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("device slot limit exceeded"));
+            }
+            Ok(slots)
+        }
+    }
+    deserializer.deserialize_seq(Slots(std::marker::PhantomData))
+}
+
 fn validate_devices(devices: &[DeviceRecord]) -> Result<()> {
+    if devices.len() > MAX_DEVICE_RECORDS {
+        bail!("device history exceeds {MAX_DEVICE_RECORDS} records");
+    }
     let mut ids = HashSet::new();
     let mut active_labels = HashSet::new();
     for device in devices {
