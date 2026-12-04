@@ -1,0 +1,28 @@
+{
+  "os_name": "macOS",
+  "os_version": "26.5.2",
+  "os_build": "25F84",
+  "kernel": "25.5.0",
+  "cpu_model": "Apple M1 Pro",
+  "core_count": 10,
+  "ram_bytes": 34359738368,
+  "work_filesystem": "apfs",
+  "git_version": "git version 2.55.0",
+  "gpg_version": "gpg (GnuPG) 2.5.21",
+  "rustc_version": "rustc 1.98.0 (88d9e12ae 2026-08-18) (Homebrew)",
+  "cargo_version": "cargo 1.98.0 (797e8a9bc 2026-08-05) (Homebrew)",
+  "godot_revision": "00932449c9f372b30301d8b5fdc1be70ec12b5c0",
+  "gcrypt_revision": "a5ff704d071f14b95b6b1fa0caa8cdbf0c6cdadb",
+  "e2ee_revision": "26084377bc0d0c3229d056fa5f77be1e1f70b521",
+  "e2ee_uncommitted_changes": false,
+  "benchmark_parameters": {
+    "rounds": 3,
+    "tiny_commits": 5,
+    "gcrypt_tiny_commits": 5,
+    "e2ee_only": false,
+    "carrier_attr_tree": true,
+    "trace": false,
+    "skip_build": false,
+    "keep_work": false
+  }
+}
