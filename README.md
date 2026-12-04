@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a>
+  · <a href="#post-quantum-by-default">Post-quantum</a>
   · <a href="#how-it-compares">How it compares</a>
   · <a href="docs/design.md">Design</a>
   · <a href="docs/spec.md">Specification</a>
@@ -29,7 +30,24 @@
 > writable; a release that changes them bumps the minor version and ships a
 > tested migration procedure first. Do not use it as your only copy of anything:
 > keep an independent copy of every repository and every key.
-> v9 uses hybrid post-quantum key delivery and signatures. [Migrate v8 using a verified checkout and a fresh root](docs/guide.md#moving-from-v8-to-v9).
+
+## Post-quantum by default
+
+Storage format v9 uses hybrid post-quantum cryptography for key delivery and
+signatures.
+
+- **Key delivery.** Each push wraps its generation key for every authorized
+  device using X-Wing (X25519 + ML-KEM-768).
+- **Signatures.** Every manifest and authorization policy carries both an
+  Ed25519 signature and an ML-DSA-65 signature. Clients accept the update
+  only when both signatures verify.
+- **Content encryption.** Git packs are encrypted as authenticated streams
+  using XChaCha20-Poly1305.
+
+To migrate from v8, create a fresh root and new device keys, then push from a
+verified checkout. Copies of the old v8 ciphertext retain their original
+protection. See the [migration guide](docs/guide.md#moving-from-v8-to-v9)
+and the [protocol specification](docs/spec.md).
 
 ## Why end-to-end encryption?
 
