@@ -76,13 +76,12 @@ encrypted whole repositories with GnuPG for years. `git-remote-e2ee` hides the
 whole repository like gcrypt, and fixes what makes that painful to live with:
 
 <p align="center">
-  <img src="docs/art/pillars.svg" alt="Fast: a one-line push sends 4.5 KB with plain Git, 921 MB with gcrypt, and 8.9 KB with git-remote-e2ee; bar charts compare push, fetch, and memory on the Godot repository. Safe: when two devices push at once, one wins and the other is rejected. No master key: every push gets a fresh key for each device, and a revoked device gets none for later pushes." width="860" />
+  <img src="docs/art/pillars.svg" alt="Fast: a one-line push grows remote storage by 4.5 KB with plain Git, 921 MB with gcrypt, and 23.9 KB with git-remote-e2ee v9; bar charts compare push, fetch, and memory on the Godot repository. Safe: when two devices push at once, one wins and the other is rejected. No master key: every push gets a fresh key for each device, and a revoked device gets none for later pushes." width="860" />
 </p>
 
-- **Fast: pushes upload only what changed.** A one-line change added about
-  9 KB to the storage in the [benchmark](docs/benchmarks.md) (logical
-  object-store growth on a local bare repository, measured on an earlier
-  build). With a Git or SFTP backend such as GitHub, gcrypt re-uploads the entire
+- **Fast: pushes upload only what changed.** A one-line change added
+  23.9 KB to the storage in the [benchmark](docs/benchmarks.md) (logical
+  object-store growth on a local bare repository, median on storage v9). With a Git or SFTP backend such as GitHub, gcrypt re-uploads the entire
   encrypted history on every push: it publishes each state as a new parentless
   commit, so Git cannot skip the packs the host already has. Plain Git is still faster on small operations, because an
   encrypted remote has to verify and decrypt on the client, and the client

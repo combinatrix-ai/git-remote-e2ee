@@ -19,12 +19,38 @@ tmpfs. The runner detects the selected filesystem and refuses tmpfs or ramfs.
 Set `TMPDIR` to a disk-backed temporary directory, or set
 `BENCH_WORK_PARENT` to a disk-backed path under `/var/tmp` or `TMPDIR`.
 
-The fresh-fetch client-disk row totals the client .git directory and any
-auxiliary cache or state.
+The fresh-fetch disk row measures logical bytes in the client’s `.git` directory
+and any external carrier cache. The gcrypt cache is already inside `.git`.
 
-## Latest reproduce run (2026-10-08)
+## Storage v9 on Apple M1 Pro (2026-12-04)
 
-The README table comes from this run of `scripts/reproduce-benchmark.sh` with
+The README chart uses the default three rounds with five one-line commits per
+round, run on a 10-core Apple M1 Pro with 32 GiB RAM, macOS 26.5.2,
+Git 2.55.0, and Rust 1.98.0.
+The runner built a clean release binary from `2608437` and used the same pinned
+Godot and gcrypt revisions as the October run. Each round started with fresh
+local remotes and clients. Tiny-operation medians cover 15 samples per tool.
+The storage row measures logical growth on the local bare remote.
+[Raw measurements](benchmarks/2026-12-04/raw.tsv) ·
+[Medians](benchmarks/2026-12-04/medians.tsv) ·
+[Environment and pinned revisions](benchmarks/2026-12-04/environment.json)
+
+| | Plain Git | `git-remote-gcrypt` | `git-remote-e2ee` |
+|---|---:|---:|---:|
+| Initial encryption (to a local directory) | 29.2 s | 10.9 s | 7.9 s |
+| Initial push | 28.6 s | 37.0 s | 23.6 s |
+| Fresh fetch | 29.0 s | 55.0 s | 41.3 s |
+| Tiny commit | 0.09 s | 0.09 s | 0.09 s |
+| Tiny push | 0.07 s | 6.7 s | 1.1 s |
+| Tiny update (fetch) | 0.07 s | 22.9 s | 0.88 s |
+| Remote object-store growth per tiny push | 4.5 KB | 921 MB | 23.9 KB |
+| Peak memory, initial push | 1.27 GiB | 0.98 GiB | 1.27 GiB |
+| Peak memory, tiny push | 37 MiB | 887 MiB | 9 MiB |
+| Client .git and carrier cache after fresh fetch (logical size) | 891 MiB | 1,780 MiB | 1,779 MiB |
+
+## Earlier reproduce run (2026-10-08)
+
+The October README table came from this run of `scripts/reproduce-benchmark.sh` with
 its defaults (three rounds, five tiny commits), at e2ee `cedc9fe` with no
 uncommitted changes, on an Apple M1 Pro (10 cores) with 32 GiB RAM,
 macOS 26.5.2, Git 2.55.0, and Homebrew Rust 1.98.0. The machine was otherwise

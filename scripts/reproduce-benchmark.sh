@@ -462,15 +462,19 @@ metric() {
     '$1 == t && $2 == p && $3 == i { print $c; exit }' "$medians_tsv"
 }
 total_client_disk_bytes() {
-  local transport=$1 git_bytes auxiliary_bytes
-  git_bytes=$(metric "$transport" fresh_fetch all 9)
-  auxiliary_bytes=$(metric "$transport" fresh_fetch all 11)
-  if [[ -z $git_bytes || $git_bytes == - ]]; then
-    printf '-'
-    return
-  fi
-  [[ -n $auxiliary_bytes && $auxiliary_bytes != - ]] || auxiliary_bytes=0
-  awk -v git="$git_bytes" -v auxiliary="$auxiliary_bytes" 'BEGIN { printf "%.0f", git + auxiliary }'
+  # gcrypt's cache is inside .git. Only e2ee has a separately measured cache.
+  awk -F '\t' -v transport="$1" '
+    $2 == transport && $3 == "fresh_fetch" {
+      printf "%.0f\n", $10 + (transport == "e2ee" ? $12 : 0)
+    }
+  ' "$results_dir/raw.tsv" | sort -n | awk '
+    { sample[NR] = $1 }
+    END {
+      if (NR == 0) print "-"
+      else if (NR % 2) printf "%.0f", sample[(NR + 1) / 2]
+      else printf "%.0f", (sample[NR / 2] + sample[NR / 2 + 1]) / 2
+    }
+  '
 }
 format_initial_time() {
   if [[ -z $1 || $1 == - ]]; then printf '—'; else awk -v n="$1" 'BEGIN { printf "%.1f s", n + 0 }'; fi
@@ -497,7 +501,7 @@ format_mib() {
     BEGIN { printf "%s MiB", grouped((n + 0) / 1048576) }
   '; fi
 }
-format_sent_bytes() {
+format_storage_growth() {
   if [[ -z $1 || $1 == - ]]; then printf '—'; else awk -v n="$1" 'BEGIN { if (n >= 1000000) printf "%.0f MB", n / 1000000; else printf "%.1f KB", n / 1000 }'; fi
 }
 
@@ -531,10 +535,10 @@ summary_file="$results_dir/summary.md"
     "$(format_operation_time "$(metric plain tiny_update all 4)")" \
     "$(format_operation_time "$(metric gcrypt tiny_update all 4)")" \
     "$(format_operation_time "$(metric e2ee tiny_update all 4)")"
-  printf '| Data sent per tiny push | %s | %s | %s |\n' \
-    "$(format_sent_bytes "$(metric plain tiny_push all 6)")" \
-    "$(format_sent_bytes "$(metric gcrypt tiny_push all 6)")" \
-    "$(format_sent_bytes "$(metric e2ee tiny_push all 6)")"
+  printf '| Remote object-store growth per tiny push | %s | %s | %s |\n' \
+    "$(format_storage_growth "$(metric plain tiny_push all 6)")" \
+    "$(format_storage_growth "$(metric gcrypt tiny_push all 6)")" \
+    "$(format_storage_growth "$(metric e2ee tiny_push all 6)")"
   printf '| Peak memory, initial push | %s | %s | %s |\n' \
     "$(format_gib "$(metric plain initial_push all 5)")" \
     "$(format_gib "$(metric gcrypt initial_push all 5)")" \
@@ -543,7 +547,7 @@ summary_file="$results_dir/summary.md"
     "$(format_mib "$(metric plain tiny_push all 5)")" \
     "$(format_mib "$(metric gcrypt tiny_push all 5)")" \
     "$(format_mib "$(metric e2ee tiny_push all 5)")"
-  printf '| Total client disk after fresh fetch (.git + auxiliary cache/state) | %s | %s | %s |\n' \
+  printf '| Client .git and carrier cache after fresh fetch (logical size) | %s | %s | %s |\n' \
     "$(format_mib "$(total_client_disk_bytes plain)")" \
     "$(format_mib "$(total_client_disk_bytes gcrypt)")" \
     "$(format_mib "$(total_client_disk_bytes e2ee)")"
