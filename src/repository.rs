@@ -1327,17 +1327,7 @@ impl<S: Storage> EncryptedRepository<S> {
     /// and tags at its refs, as `git fetch` through the helper would.
     pub fn fetch_into(&self, repo: &GitRepository, remote_name: &str) -> Result<Manifest> {
         let manifest = self.import_packs(repo)?;
-        for (reference, object) in &manifest.refs {
-            match git::InnerRefKind::of(reference)? {
-                git::InnerRefKind::Branch => {
-                    let short = reference.strip_prefix("refs/heads/").unwrap();
-                    git::update_ref(repo, &format!("refs/remotes/{remote_name}/{short}"), object)?;
-                }
-                git::InnerRefKind::Tag => {
-                    git::create_tag_if_absent_or_matching(repo, reference, object)?;
-                }
-            }
-        }
+        update_fetched_refs(repo, remote_name, &manifest)?;
         Ok(manifest)
     }
 
@@ -1359,17 +1349,7 @@ impl<S: Storage> EncryptedRepository<S> {
         progress.imported_generation = Some(current.manifest.generation);
         progress.verified_refs = current.manifest.refs.clone();
         checkout.write(progress.clone())?;
-        for (reference, object) in &current.manifest.refs {
-            match git::InnerRefKind::of(reference)? {
-                git::InnerRefKind::Branch => {
-                    let short = reference.strip_prefix("refs/heads/").unwrap();
-                    git::update_ref(repo, &format!("refs/remotes/{remote_name}/{short}"), object)?;
-                }
-                git::InnerRefKind::Tag => {
-                    git::create_tag_if_absent_or_matching(repo, reference, object)?;
-                }
-            }
-        }
+        update_fetched_refs(repo, remote_name, &current.manifest)?;
         Ok(current.manifest.clone())
     }
 
@@ -2656,6 +2636,21 @@ impl<S: Storage> EncryptedRepository<S> {
         }
         Ok(id)
     }
+}
+
+fn update_fetched_refs(repo: &GitRepository, remote_name: &str, manifest: &Manifest) -> Result<()> {
+    for (reference, object) in &manifest.refs {
+        match git::InnerRefKind::of(reference)? {
+            git::InnerRefKind::Branch => {
+                let short = reference.strip_prefix("refs/heads/").unwrap();
+                git::update_ref(repo, &format!("refs/remotes/{remote_name}/{short}"), object)?;
+            }
+            git::InnerRefKind::Tag => {
+                git::create_tag_if_absent_or_matching(repo, reference, object)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks one ref change against the parent's refs and returns the object the
