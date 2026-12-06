@@ -550,15 +550,13 @@ floor. Explicit `bootstrap --force-full-check` and `verify --force-full-check`
 authenticate the full chain without these cumulative limits, while retaining
 per-object limits; their time and memory costs grow with history length.
 
-A returning client whose machine floor contains the authenticated
+A returning client whose format-3 machine floor contains the authenticated
 manifest and policy traverses from `HEAD` to that exact manifest ID, validates
 each new hop using the cached policy, and imports only the deltas of generations
-newer than its recorded import progress. If the floor lacks that state (a
-format 1 floor written by an earlier release), it traverses to genesis, MUST
-reach the pinned manifest ID, and then rewrites the floor in the current
-format. Import progress is local cache state, not an authorization source. The
-floor's cached manifest and policy are the trusted validation anchor and MUST
-be updated atomically with its ID and generation.
+newer than its recorded import progress. Older floor formats are rejected
+without migration. Import progress is local cache state, not an authorization
+source. The floor's cached manifest and policy are the trusted validation
+anchor and MUST be updated atomically with its ID and generation.
 
 After importing the required deltas, the client MUST verify that every current
 ref resolves to a complete local Git object graph before moving remote-tracking

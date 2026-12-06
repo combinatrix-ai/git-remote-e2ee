@@ -82,12 +82,9 @@ correct `XDG_STATE_HOME` or a floor backup before continuing.
 Each clone records its import progress and its binding to the last authenticated
 head under `.git/git-remote-e2ee/<repository-root>/`. Deleting
 `progress.json` causes a full re-import and removes evidence used to detect a
-missing or replaced machine floor. A format-2 progress file has no binding and
-can be carried forward only when the format-3 floor records its legacy pin and
-is at least as new as the imported generation. A fresh or recreated format-3
-floor has no such record and is refused; delete this checkout's
-`.git/git-remote-e2ee/<repository-root>/progress.json` only when intentionally
-re-adopting it as a new checkout of this machine.
+missing or replaced machine floor. Checkout progress uses format 3 and must
+include a binding to the machine floor. Older progress and floor formats are
+rejected without migration.
 
 ## Git host as storage (carrier-Git backend)
 
