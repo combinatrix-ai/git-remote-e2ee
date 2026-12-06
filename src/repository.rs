@@ -247,6 +247,36 @@ struct CommittedManifest {
     resolved_head: Option<OpenedState>,
 }
 
+impl CommittedManifest {
+    fn record_floor<'a>(
+        &'a self,
+        floor: &FloorGuard,
+        proposed: &'a Manifest,
+        policy: Vec<u8>,
+    ) -> Result<(&'a str, &'a Manifest)> {
+        warn_publication_bookkeeping(&self.id, &self.publication);
+        let (id, manifest, policy) = match &self.resolved_head {
+            Some(head) => (head.id.as_str(), &head.manifest, head.policy.to_bytes()?),
+            None => (self.id.as_str(), proposed, policy),
+        };
+        publication_failpoint("continuity-floor")?;
+        floor.advance(ContinuityFloor::at(id, manifest, policy))?;
+        Ok((id, manifest))
+    }
+}
+
+impl CheckoutProgress {
+    fn bind_published_head(&mut self, (id, manifest): (&str, &Manifest)) -> bool {
+        let Some(binding) = &mut self.binding else {
+            return false;
+        };
+        id.clone_into(&mut binding.head_id);
+        binding.generation = manifest.generation;
+        binding.policy_generation = manifest.policy_generation;
+        true
+    }
+}
+
 struct ManifestPublication<'a> {
     floor: &'a FloorGuard,
     checkout: Option<&'a Checkout>,
@@ -1000,59 +1030,33 @@ impl<S: Storage> EncryptedRepository<S> {
             }
             Err(error) => return Err(error),
         };
-        let manifest_id = committed.id;
-        warn_publication_bookkeeping(&manifest_id, &committed.publication);
-        let floor_update = (|| {
-            let (floor_head_id, floor_manifest, floor_policy) =
-                match committed.resolved_head.as_ref() {
-                    Some(head) => (&head.id, &head.manifest, head.policy.to_bytes()?),
-                    None => (&manifest_id, &next, floor_policy),
-                };
-            publication_failpoint("continuity-floor")?;
-            floor.advance(ContinuityFloor::at(
-                floor_head_id,
-                floor_manifest,
-                floor_policy,
-            ))
-        })();
-        if let Err(error) = floor_update {
-            if floor_failure_is_error {
-                return Err(RevocationRecoveryNeeded::generic(
-                    manifest_id,
-                    RevocationRecoveryKind::ContinuityFloorNotSaved,
-                    error,
-                )
-                .into());
+        let head = match committed.record_floor(&floor, &next, floor_policy) {
+            Ok(head) => head,
+            Err(error) => {
+                if floor_failure_is_error {
+                    return Err(RevocationRecoveryNeeded::generic(
+                        committed.id,
+                        RevocationRecoveryKind::ContinuityFloorNotSaved,
+                        error,
+                    )
+                    .into());
+                }
+                warn_published_step(&committed.id, "continuity floor not saved");
+                return Ok((committed.id, next_policy.id));
             }
-            warn_published_step(&manifest_id, "continuity floor not saved");
-            return Ok((manifest_id, next_policy.id));
-        }
+        };
         if let (Some(checkout), Some(progress)) = (&checkout, &mut progress) {
-            let Some(floor_id) = progress
-                .binding
-                .as_ref()
-                .map(|binding| binding.floor_id.clone())
-            else {
-                warn_published_step(&manifest_id, "checkout floor identity unavailable");
-                return Ok((manifest_id, next_policy.id));
-            };
-            let (binding_head_id, binding_manifest) = committed
-                .resolved_head
-                .as_ref()
-                .map_or((&manifest_id, &next), |head| (&head.id, &head.manifest));
-            progress.binding = Some(CheckoutBinding {
-                floor_id,
-                head_id: binding_head_id.clone(),
-                generation: binding_manifest.generation,
-                policy_generation: binding_manifest.policy_generation,
-            });
+            if !progress.bind_published_head(head) {
+                warn_published_step(&committed.id, "checkout floor identity unavailable");
+                return Ok((committed.id, next_policy.id));
+            }
             let progress_write = publication_failpoint("checkout-progress")
                 .and_then(|()| checkout.write(progress.clone()));
             if progress_write.is_err() {
-                warn_published_step(&manifest_id, "checkout progress write failed");
+                warn_published_step(&committed.id, "checkout progress write failed");
             }
         }
-        Ok((manifest_id, next_policy.id))
+        Ok((committed.id, next_policy.id))
     }
 
     /// Returns the current membership only after the head passes the machine
@@ -1270,43 +1274,17 @@ impl<S: Storage> EncryptedRepository<S> {
             authorization: ManifestAuthorization::Writer,
             manifest: next.clone(),
         })?;
-        let next_id = committed.id;
-        warn_publication_bookkeeping(&next_id, &committed.publication);
-        let floor_update = (|| {
-            let (floor_head_id, floor_manifest, floor_policy) =
-                match committed.resolved_head.as_ref() {
-                    Some(head) => (&head.id, &head.manifest, head.policy.to_bytes()?),
-                    None => (&next_id, &next, floor_policy),
-                };
-            publication_failpoint("continuity-floor")?;
-            floor.advance(ContinuityFloor::at(
-                floor_head_id,
-                floor_manifest,
-                floor_policy,
-            ))
-        })();
-        if floor_update.is_err() {
-            warn_published_step(&next_id, "continuity floor not saved");
-            return Ok(next_id);
-        }
-        let Some(floor_id) = progress
-            .binding
-            .as_ref()
-            .map(|binding| binding.floor_id.clone())
-        else {
-            warn_published_step(&next_id, "checkout floor identity unavailable");
-            return Ok(next_id);
+        let head = match committed.record_floor(floor, &next, floor_policy) {
+            Ok(head) => head,
+            Err(_) => {
+                warn_published_step(&committed.id, "continuity floor not saved");
+                return Ok(committed.id);
+            }
         };
-        let (binding_head_id, binding_manifest) = committed
-            .resolved_head
-            .as_ref()
-            .map_or((&next_id, &next), |head| (&head.id, &head.manifest));
-        progress.binding = Some(CheckoutBinding {
-            floor_id,
-            head_id: binding_head_id.clone(),
-            generation: binding_manifest.generation,
-            policy_generation: binding_manifest.policy_generation,
-        });
+        if !progress.bind_published_head(head) {
+            warn_published_step(&committed.id, "checkout floor identity unavailable");
+            return Ok(committed.id);
+        }
         if committed.resolved_head.is_none()
             && progress.verified_refs == current.manifest.refs
             && git::has_complete_object_graph(repo)
@@ -1318,26 +1296,16 @@ impl<S: Storage> EncryptedRepository<S> {
         let progress_write = publication_failpoint("checkout-progress")
             .and_then(|()| checkout.write(progress.clone()));
         if progress_write.is_err() {
-            warn_published_step(&next_id, "checkout progress write failed");
+            warn_published_step(&committed.id, "checkout progress write failed");
         }
-        Ok(next_id)
+        Ok(committed.id)
     }
 
     /// Imports the current generation and points `refs/remotes/<remote_name>/*`
     /// and tags at its refs, as `git fetch` through the helper would.
     pub fn fetch_into(&self, repo: &GitRepository, remote_name: &str) -> Result<Manifest> {
         let manifest = self.import_packs(repo)?;
-        for (reference, object) in &manifest.refs {
-            match git::InnerRefKind::of(reference)? {
-                git::InnerRefKind::Branch => {
-                    let short = reference.strip_prefix("refs/heads/").unwrap();
-                    git::update_ref(repo, &format!("refs/remotes/{remote_name}/{short}"), object)?;
-                }
-                git::InnerRefKind::Tag => {
-                    git::create_tag_if_absent_or_matching(repo, reference, object)?;
-                }
-            }
-        }
+        update_fetched_refs(repo, remote_name, &manifest)?;
         Ok(manifest)
     }
 
@@ -1359,17 +1327,7 @@ impl<S: Storage> EncryptedRepository<S> {
         progress.imported_generation = Some(current.manifest.generation);
         progress.verified_refs = current.manifest.refs.clone();
         checkout.write(progress.clone())?;
-        for (reference, object) in &current.manifest.refs {
-            match git::InnerRefKind::of(reference)? {
-                git::InnerRefKind::Branch => {
-                    let short = reference.strip_prefix("refs/heads/").unwrap();
-                    git::update_ref(repo, &format!("refs/remotes/{remote_name}/{short}"), object)?;
-                }
-                git::InnerRefKind::Tag => {
-                    git::create_tag_if_absent_or_matching(repo, reference, object)?;
-                }
-            }
-        }
+        update_fetched_refs(repo, remote_name, &current.manifest)?;
         Ok(current.manifest.clone())
     }
 
@@ -2656,6 +2614,21 @@ impl<S: Storage> EncryptedRepository<S> {
         }
         Ok(id)
     }
+}
+
+fn update_fetched_refs(repo: &GitRepository, remote_name: &str, manifest: &Manifest) -> Result<()> {
+    for (reference, object) in &manifest.refs {
+        match git::InnerRefKind::of(reference)? {
+            git::InnerRefKind::Branch => {
+                let short = reference.strip_prefix("refs/heads/").unwrap();
+                git::update_ref(repo, &format!("refs/remotes/{remote_name}/{short}"), object)?;
+            }
+            git::InnerRefKind::Tag => {
+                git::create_tag_if_absent_or_matching(repo, reference, object)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks one ref change against the parent's refs and returns the object the

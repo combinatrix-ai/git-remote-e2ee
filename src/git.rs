@@ -561,50 +561,34 @@ fn ensure_refs_connected_with_budget(
     let mut commit_roots = Vec::new();
     let mut verified_commit_roots = Vec::new();
     let mut checked_trees = HashSet::new();
-    for (reference, object) in refs {
-        let ref_kind = InnerRefKind::of(reference)?;
-        let target = resolve_tag_chain(&mut objects, reference, object, "fetched")?;
-        match target.kind {
-            GitObjectType::Commit => commit_roots.push(target.oid),
-            GitObjectType::Tree if ref_kind == InnerRefKind::Tag => {
-                if checked_trees.insert(target.oid.clone()) {
-                    ensure_tree_connected(
-                        repo,
-                        &mut objects,
-                        reference,
-                        &target.oid,
-                        &mut tree_budget,
-                    )?;
-                }
-            }
-            GitObjectType::Blob if ref_kind == InnerRefKind::Tag => {}
-            _ => bail!("fetched ref {reference} does not resolve to a supported Git object"),
-        }
-    }
-
     // A successful prior connectivity check makes every object reachable from
-    // these tips a trusted frontier. Git objects are immutable and
+    // the verified tips a trusted frontier. Git objects are immutable and
     // content-addressed, so a later fetch only needs to walk objects newly
     // reachable beyond that frontier. Still require the frontier tips to be
     // present locally so corruption or an unexpected local prune fails closed.
-    for (reference, object) in verified_refs {
-        let ref_kind = InnerRefKind::of(reference)?;
-        let target = resolve_tag_chain(&mut objects, reference, object, "verified")?;
-        match target.kind {
-            GitObjectType::Commit => verified_commit_roots.push(target.oid),
-            GitObjectType::Tree if ref_kind == InnerRefKind::Tag => {
-                if checked_trees.insert(target.oid.clone()) {
-                    ensure_tree_connected(
-                        repo,
-                        &mut objects,
-                        reference,
-                        &target.oid,
-                        &mut tree_budget,
-                    )?;
+    for (tips, label, roots) in [
+        (refs, "fetched", &mut commit_roots),
+        (verified_refs, "verified", &mut verified_commit_roots),
+    ] {
+        for (reference, object) in tips {
+            let ref_kind = InnerRefKind::of(reference)?;
+            let target = resolve_tag_chain(&mut objects, reference, object, label)?;
+            match target.kind {
+                GitObjectType::Commit => roots.push(target.oid),
+                GitObjectType::Tree if ref_kind == InnerRefKind::Tag => {
+                    if checked_trees.insert(target.oid.clone()) {
+                        ensure_tree_connected(
+                            repo,
+                            &mut objects,
+                            reference,
+                            &target.oid,
+                            &mut tree_budget,
+                        )?;
+                    }
                 }
+                GitObjectType::Blob if ref_kind == InnerRefKind::Tag => {}
+                _ => bail!("{label} ref {reference} does not resolve to a supported Git object"),
             }
-            GitObjectType::Blob if ref_kind == InnerRefKind::Tag => {}
-            _ => bail!("verified ref {reference} does not resolve to a supported Git object"),
         }
     }
 
