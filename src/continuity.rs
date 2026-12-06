@@ -15,12 +15,6 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::Manifest;
 
 const FLOOR_FORMAT: u32 = 3;
-const ANCHORED_FLOOR_FORMAT: u32 = 2;
-/// Written by releases before the floor cached its authenticated anchor. Such
-/// a floor still pins the head, so the next operation authenticates the chain
-/// from genesis, checks that it reaches the pinned head, and rewrites the floor
-/// in the current format.
-const ANCHORLESS_FLOOR_FORMAT: u32 = 1;
 
 /// `$XDG_STATE_HOME/git-e2ee`, or `~/.local/state/git-e2ee`. Only binaries
 /// call this; the library takes its state directory explicitly.
@@ -76,10 +70,6 @@ impl ContinuityFloor {
             anchor_policy: Some(policy),
         }
     }
-
-    pub fn needs_genesis_revalidation(&self) -> bool {
-        self.format_version != FLOOR_FORMAT
-    }
 }
 
 /// Exclusive hold on one root's floor. Every operation that reads or
@@ -119,10 +109,7 @@ impl FloorGuard {
     pub fn read(&self) -> Result<Option<ContinuityFloor>> {
         let floor: Option<ContinuityFloor> = read_json(&self.path)?;
         if let Some(floor) = &floor
-            && !matches!(floor.format_version, FLOOR_FORMAT | ANCHORED_FLOOR_FORMAT)
-            && !(floor.format_version == ANCHORLESS_FLOOR_FORMAT
-                && floor.anchor_manifest.is_none()
-                && floor.anchor_policy.is_none())
+            && floor.format_version != FLOOR_FORMAT
         {
             bail!(
                 "unsupported continuity floor format {}",
@@ -130,14 +117,11 @@ impl FloorGuard {
             )
         }
         if let Some(floor) = &floor {
-            match floor.format_version {
-                FLOOR_FORMAT if !valid_floor_id(&floor.floor_id) => {
-                    bail!("continuity floor has an invalid floor identifier")
-                }
-                ANCHORED_FLOOR_FORMAT | ANCHORLESS_FLOOR_FORMAT if !floor.floor_id.is_empty() => {
-                    bail!("legacy continuity floor unexpectedly has a floor identifier")
-                }
-                _ => {}
+            if !valid_floor_id(&floor.floor_id) {
+                bail!("continuity floor has an invalid floor identifier")
+            }
+            if floor.anchor_manifest.is_none() || floor.anchor_policy.is_none() {
+                bail!("continuity floor is missing its authenticated anchor")
             }
             match (
                 floor.upgraded_from_head_id.as_deref(),
@@ -148,25 +132,10 @@ impl FloorGuard {
                     if floor.format_version == FLOOR_FORMAT
                         && valid_manifest_id(head_id)
                         && generation <= floor.generation => {}
-                _ => bail!("continuity floor has an invalid legacy upgrade record"),
+                _ => bail!("continuity floor has inconsistent upgrade metadata"),
             }
         }
         Ok(floor)
-    }
-
-    pub fn upgrade(&self) -> Result<Option<ContinuityFloor>> {
-        let Some(mut floor) = self.read()? else {
-            return Ok(None);
-        };
-        if floor.format_version == FLOOR_FORMAT {
-            return Ok(Some(floor));
-        }
-        floor.upgraded_from_head_id = Some(floor.head_id.clone());
-        floor.upgraded_from_generation = Some(floor.generation);
-        floor.format_version = FLOOR_FORMAT;
-        floor.floor_id = new_floor_id();
-        self.write(&floor)?;
-        Ok(Some(floor))
     }
 
     /// Moves the floor to `next` unless it already stands at a later
@@ -176,9 +145,7 @@ impl FloorGuard {
             if previous.repository_root != next.repository_root {
                 bail!("remote repository root changed")
             }
-            if !previous.floor_id.is_empty() {
-                next.floor_id = previous.floor_id.clone();
-            }
+            next.floor_id = previous.floor_id.clone();
             next.upgraded_from_head_id = previous.upgraded_from_head_id.clone();
             next.upgraded_from_generation = previous.upgraded_from_generation;
             if previous.generation > next.generation {
@@ -195,9 +162,6 @@ impl FloorGuard {
             }
         }
         next.format_version = FLOOR_FORMAT;
-        if next.floor_id.is_empty() {
-            next.floor_id = new_floor_id();
-        }
         self.write(&next)
     }
 
@@ -345,8 +309,21 @@ pub(crate) fn testing_write_floor(
         head_id: head_id.to_owned(),
         generation,
         policy_generation: 1,
-        anchor_manifest: None,
-        anchor_policy: None,
+        anchor_manifest: Some(Manifest {
+            format_version: crate::FORMAT_VERSION,
+            repository_root: repository_root.to_owned(),
+            generation,
+            previous: None,
+            policy_id: String::new(),
+            policy_generation: 1,
+            authorization: crate::manifest::ManifestAuthorization::Writer,
+            total_pack_count: 0,
+            refs: std::collections::BTreeMap::new(),
+            new_packs: Vec::new(),
+            predecessor_key_wrap: None,
+            introduced_policy: None,
+        }),
+        anchor_policy: Some(Vec::new()),
     })?;
     Ok(guard.path.clone())
 }

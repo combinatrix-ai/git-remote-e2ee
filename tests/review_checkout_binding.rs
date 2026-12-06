@@ -210,17 +210,6 @@ fn returning_checkout_rejects_missing_floor() {
         second_commit
     );
 
-    let old_progress_path = state_dir(&destination, &key.repository_root).join("progress.json");
-    let mut old_progress = read_json(&old_progress_path);
-    assert_eq!(old_progress["imported_generation"], 2);
-    old_progress["format_version"] = 2.into();
-    old_progress.as_object_mut().unwrap().remove("binding");
-    fs::write(
-        &old_progress_path,
-        serde_json::to_vec_pretty(&old_progress).unwrap(),
-    )
-    .unwrap();
-
     fs::remove_dir_all(&storage).unwrap();
     copy_tree(&first_snapshot, &storage);
     fs::remove_dir_all(&state_home).unwrap();
@@ -391,7 +380,7 @@ fn recreated_floor_is_rejected() {
 }
 
 #[test]
-fn format2_floor_upgrades_in_place() {
+fn legacy_floor_formats_are_rejected_without_rewriting() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
     let destination = temporary.path().join("destination");
@@ -428,28 +417,64 @@ fn format2_floor_upgrades_in_place() {
     let floor_path = machine_state
         .join(&key.repository_root)
         .join("continuity.json");
-    let mut floor = read_json(&floor_path);
-    let original = floor.clone();
-    floor["format_version"] = 2.into();
-    floor.as_object_mut().unwrap().remove("floor_id");
-    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
+    let current_floor = read_json(&floor_path);
+    for version in [1, 2] {
+        let mut legacy_floor = current_floor.clone();
+        legacy_floor["format_version"] = version.into();
+        legacy_floor.as_object_mut().unwrap().remove("floor_id");
+        if version == 1 {
+            legacy_floor
+                .as_object_mut()
+                .unwrap()
+                .remove("anchor_manifest");
+            legacy_floor
+                .as_object_mut()
+                .unwrap()
+                .remove("anchor_policy");
+        }
+        fs::write(
+            &floor_path,
+            serde_json::to_vec_pretty(&legacy_floor).unwrap(),
+        )
+        .unwrap();
 
-    EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        &machine_state,
+        let error = EncryptedRepository::new(
+            FilesystemStorage::new(&storage),
+            key.clone(),
+            &machine_state,
+        )
+        .verify_ciphertext()
+        .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains(&format!("unsupported continuity floor format {version}")),
+            "{error:#}"
+        );
+        assert_eq!(read_json(&floor_path), legacy_floor);
+    }
+
+    let mut anchorless_floor = current_floor;
+    anchorless_floor
+        .as_object_mut()
+        .unwrap()
+        .remove("anchor_manifest");
+    anchorless_floor
+        .as_object_mut()
+        .unwrap()
+        .remove("anchor_policy");
+    fs::write(
+        &floor_path,
+        serde_json::to_vec_pretty(&anchorless_floor).unwrap(),
     )
-    .verify_ciphertext()
     .unwrap();
-    let upgraded = read_json(&floor_path);
-    assert_eq!(upgraded["format_version"], 3);
-    assert_eq!(upgraded["repository_root"], original["repository_root"]);
-    assert_eq!(upgraded["head_id"], original["head_id"]);
-    assert_eq!(upgraded["generation"], original["generation"]);
-    assert_eq!(upgraded["policy_generation"], original["policy_generation"]);
-    assert_eq!(upgraded["anchor_manifest"], original["anchor_manifest"]);
-    assert_eq!(upgraded["anchor_policy"], original["anchor_policy"]);
-    assert_eq!(upgraded["floor_id"].as_str().unwrap().len(), 32);
+    let error = EncryptedRepository::new(FilesystemStorage::new(&storage), key, &machine_state)
+        .verify_ciphertext()
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("continuity floor is missing its authenticated anchor"),
+        "{error:#}"
+    );
+    assert_eq!(read_json(&floor_path), anchorless_floor);
 }
 
 #[test]
@@ -505,7 +530,7 @@ fn interrupted_first_use_resumes() {
 }
 
 #[test]
-fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
+fn upgraded_floor_metadata_preserves_current_checkout_binding() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
     let destination = temporary.path().join("destination");
@@ -547,22 +572,15 @@ fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
         .join(&key.repository_root)
         .join("continuity.json");
     let mut floor = read_json(&floor_path);
-    let legacy_head = floor["head_id"].clone();
-    floor["format_version"] = 2.into();
-    floor.as_object_mut().unwrap().remove("floor_id");
+    let prior_head = floor["head_id"].clone();
+    floor["upgraded_from_head_id"] = prior_head;
+    floor["upgraded_from_generation"] = 1.into();
     fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
     let progress_path = destination
         .join(".git/git-remote-e2ee")
         .join(&key.repository_root)
         .join("progress.json");
-    let mut progress = read_json(&progress_path);
-    progress["format_version"] = 2.into();
-    progress.as_object_mut().unwrap().remove("binding");
-    fs::write(
-        &progress_path,
-        serde_json::to_vec_pretty(&progress).unwrap(),
-    )
-    .unwrap();
+    let prior_progress = read_json(&progress_path);
 
     push("two\n");
     reader
@@ -574,9 +592,9 @@ fn checkout_from_the_previous_release_fetches_and_gains_a_binding() {
     assert_eq!(floor["format_version"], 3);
     assert_eq!(floor["generation"], 2);
     assert_eq!(progress["format_version"], 3);
-    assert_eq!(floor["upgraded_from_head_id"], legacy_head);
     assert_eq!(floor["upgraded_from_generation"], 1);
     assert_binding(&progress, &floor);
+    assert_eq!(prior_progress["format_version"], 3);
 }
 
 #[test]
@@ -983,7 +1001,7 @@ fn published_operations_succeed_when_progress_write_fails() {
 }
 
 #[test]
-fn legacy_progress_refuses_format3_floor() {
+fn legacy_checkout_progress_is_rejected_without_rewriting() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source");
     let destination = temporary.path().join("destination");
@@ -1043,237 +1061,10 @@ fn legacy_progress_refuses_format3_floor() {
     let error = reader.fetch_into(&checkout, "origin").unwrap_err();
     let message = format!("{error:#}");
     assert!(
-        message.contains("format-2 checkout progress has no binding"),
+        message.contains("unsupported checkout progress format 2"),
         "{message}"
     );
-    assert!(
-        message.contains(&progress_path.display().to_string()),
-        "{message}"
-    );
-    assert!(
-        message.contains("re-adopt it as a new checkout of this machine"),
-        "{message}"
-    );
-
-    let floor_path = machine_state
-        .join(&key.repository_root)
-        .join("continuity.json");
-    let mut floor = read_json(&floor_path);
-    let legacy_head = floor["head_id"].clone();
-    floor["format_version"] = 2.into();
-    floor.as_object_mut().unwrap().remove("floor_id");
-    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
-    let error = reader.fetch_into(&checkout, "origin").unwrap_err();
-    assert!(format!("{error:#}").contains("machine floor is only at generation 1"));
-    assert_eq!(read_json(&floor_path)["format_version"], 2);
-
-    progress["imported_generation"] = 1.into();
-    fs::write(
-        &progress_path,
-        serde_json::to_vec_pretty(&progress).unwrap(),
-    )
-    .unwrap();
-    reader.fetch_into(&checkout, "origin").unwrap();
-    let floor = read_json(&floor_path);
-    let progress = read_json(&progress_path);
-    assert_eq!(floor["generation"], 2);
-    assert_eq!(floor["upgraded_from_head_id"], legacy_head);
-    assert_eq!(floor["upgraded_from_generation"], 1);
-    assert_binding(&progress, &floor);
-}
-
-#[test]
-fn legacy_progress_cannot_adopt_a_floor_upgraded_from_an_older_pin() {
-    let temporary = tempfile::tempdir().unwrap();
-    let source = temporary.path().join("source");
-    let destination = temporary.path().join("destination");
-    let other_checkout = temporary.path().join("other-checkout");
-    let storage = temporary.path().join("storage");
-    let first_snapshot = temporary.path().join("generation-one-storage");
-    let machine_state = temporary.path().join("machine-state/git-e2ee");
-    initialize_git(&source);
-    initialize_git(&destination);
-    let key = KeyFile::generate();
-    let writer = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        temporary.path().join("writer-state"),
-    );
-    writer.initialize("owner").unwrap();
-    let first_commit = commit(&source, "generation one\n", "first");
-    writer
-        .push_ref(
-            &GitRepository::open(&source).unwrap(),
-            "refs/heads/main",
-            RefChange::Update {
-                source: "refs/heads/main",
-                force: false,
-            },
-        )
-        .unwrap();
-    copy_tree(&storage, &first_snapshot);
-
-    let reader = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        &machine_state,
-    );
-    let checkout = GitRepository::open(&destination).unwrap();
-    reader.fetch_into(&checkout, "origin").unwrap();
-    let floor_path = machine_state
-        .join(&key.repository_root)
-        .join("continuity.json");
-    let mut floor_v2 = read_json(&floor_path);
-    floor_v2["format_version"] = 2.into();
-    floor_v2.as_object_mut().unwrap().remove("floor_id");
-
-    commit(&source, "generation two\n", "second");
-    writer
-        .push_ref(
-            &GitRepository::open(&source).unwrap(),
-            "refs/heads/main",
-            RefChange::Update {
-                source: "refs/heads/main",
-                force: false,
-            },
-        )
-        .unwrap();
-    reader.fetch_into(&checkout, "origin").unwrap();
-    let progress_path = state_dir(&destination, &key.repository_root).join("progress.json");
-    let mut progress = read_json(&progress_path);
-    assert_eq!(progress["imported_generation"], 2);
-    progress["format_version"] = 2.into();
-    progress.as_object_mut().unwrap().remove("binding");
-    fs::write(
-        &progress_path,
-        serde_json::to_vec_pretty(&progress).unwrap(),
-    )
-    .unwrap();
-
-    fs::remove_dir_all(&storage).unwrap();
-    copy_tree(&first_snapshot, &storage);
-    fs::write(&floor_path, serde_json::to_vec_pretty(&floor_v2).unwrap()).unwrap();
-
-    git(
-        &source,
-        &["clone", "-q", ".", other_checkout.to_str().unwrap()],
-    );
-    git(&other_checkout, &["config", "user.name", "E2EE Test"]);
-    git(
-        &other_checkout,
-        &["config", "user.email", "e2ee-test@example.invalid"],
-    );
-    git(
-        &other_checkout,
-        &["checkout", "-q", "-B", "main", &first_commit],
-    );
-    let other_writer = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        &machine_state,
-    );
-    for (contents, message) in [
-        ("alternate generation two\n", "alternate second"),
-        ("alternate generation three\n", "alternate third"),
-    ] {
-        commit(&other_checkout, contents, message);
-        other_writer
-            .push_ref(
-                &GitRepository::open(&other_checkout).unwrap(),
-                "refs/heads/main",
-                RefChange::Update {
-                    source: "refs/heads/main",
-                    force: true,
-                },
-            )
-            .unwrap();
-    }
-
-    let error = reader.fetch_into(&checkout, "origin").unwrap_err();
-    let message = format!("{error:#}");
-    assert!(message.contains("upgraded from generation 1"), "{message}");
-    assert!(
-        message.contains(&progress_path.display().to_string()),
-        "{message}"
-    );
-    assert_eq!(read_json(&floor_path)["generation"], 3);
-}
-
-#[test]
-fn interrupted_legacy_migration_resumes_from_upgrade_record() {
-    let temporary = tempfile::tempdir().unwrap();
-    let source = temporary.path().join("source");
-    let destination = temporary.path().join("destination");
-    let storage = temporary.path().join("storage");
-    let machine_state = temporary.path().join("machine-state/git-e2ee");
-    initialize_git(&source);
-    initialize_git(&destination);
-    let key = KeyFile::generate();
-    let writer = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        temporary.path().join("writer-state"),
-    );
-    writer.initialize("owner").unwrap();
-    commit(&source, "generation one\n", "first");
-    writer
-        .push_ref(
-            &GitRepository::open(&source).unwrap(),
-            "refs/heads/main",
-            RefChange::Update {
-                source: "refs/heads/main",
-                force: false,
-            },
-        )
-        .unwrap();
-    let reader = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        &machine_state,
-    );
-    let checkout = GitRepository::open(&destination).unwrap();
-    reader.fetch_into(&checkout, "origin").unwrap();
-
-    let floor_path = machine_state
-        .join(&key.repository_root)
-        .join("continuity.json");
-    let progress_path = state_dir(&destination, &key.repository_root).join("progress.json");
-    let mut floor = read_json(&floor_path);
-    let legacy_head = floor["head_id"].clone();
-    let legacy_generation = floor["generation"].clone();
-    floor["format_version"] = 2.into();
-    floor.as_object_mut().unwrap().remove("floor_id");
-    floor
-        .as_object_mut()
-        .unwrap()
-        .remove("upgraded_from_head_id");
-    floor
-        .as_object_mut()
-        .unwrap()
-        .remove("upgraded_from_generation");
-    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
-
-    let mut progress = read_json(&progress_path);
-    progress["format_version"] = 2.into();
-    progress.as_object_mut().unwrap().remove("binding");
-    fs::write(
-        &progress_path,
-        serde_json::to_vec_pretty(&progress).unwrap(),
-    )
-    .unwrap();
-
-    floor["format_version"] = 3.into();
-    floor["floor_id"] = "ab".repeat(16).into();
-    floor["upgraded_from_head_id"] = legacy_head;
-    floor["upgraded_from_generation"] = legacy_generation;
-    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
-
-    reader.fetch_into(&checkout, "origin").unwrap();
-    let floor = read_json(&floor_path);
-    let progress = read_json(&progress_path);
-    assert_eq!(floor["upgraded_from_generation"], 1);
-    assert_eq!(progress["format_version"], 3);
-    assert_binding(&progress, &floor);
+    assert_eq!(read_json(&progress_path), progress);
 }
 
 #[test]
@@ -1389,64 +1180,6 @@ fn recover_updates_binding_after_floor_advance() {
     assert_eq!(floor["generation"], 2);
     assert_binding(&progress, &floor);
     assert_eq!(progress["imported_generation"], imported_before);
-}
-
-#[test]
-fn legacy_floor_upgrade_reauthenticates_from_genesis() {
-    let temporary = tempfile::tempdir().unwrap();
-    let source = temporary.path().join("source");
-    let destination = temporary.path().join("destination");
-    let storage = temporary.path().join("storage");
-    let machine_state = temporary.path().join("machine-state/git-e2ee");
-    initialize_git(&source);
-    initialize_git(&destination);
-    let key = KeyFile::generate();
-    let writer = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        temporary.path().join("writer-state"),
-    );
-    let genesis_id = writer.initialize("owner").unwrap();
-    commit(&source, "generation one\n", "first");
-    writer
-        .push_ref(
-            &GitRepository::open(&source).unwrap(),
-            "refs/heads/main",
-            RefChange::Update {
-                source: "refs/heads/main",
-                force: false,
-            },
-        )
-        .unwrap();
-    let reader = EncryptedRepository::new(
-        FilesystemStorage::new(&storage),
-        key.clone(),
-        &machine_state,
-    );
-    reader
-        .fetch_into(&GitRepository::open(&destination).unwrap(), "origin")
-        .unwrap();
-
-    let floor_path = machine_state
-        .join(&key.repository_root)
-        .join("continuity.json");
-    let mut floor = read_json(&floor_path);
-    floor["format_version"] = 2.into();
-    floor.as_object_mut().unwrap().remove("floor_id");
-    fs::write(&floor_path, serde_json::to_vec_pretty(&floor).unwrap()).unwrap();
-    fs::remove_file(
-        storage
-            .join("manifests")
-            .join(&genesis_id[..2])
-            .join(&genesis_id),
-    )
-    .unwrap();
-
-    let error = reader.list_devices().unwrap_err();
-    assert!(format!("{error:#}").contains("unavailable"));
-    let unchanged_floor = read_json(&floor_path);
-    assert_eq!(unchanged_floor["format_version"], 2);
-    assert!(unchanged_floor.get("floor_id").is_none());
 }
 
 #[test]

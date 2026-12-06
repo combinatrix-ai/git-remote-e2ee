@@ -104,9 +104,6 @@ floor or checkout progress cannot tell an old or forked history from the real
 one; that needs an external anchor, which is not implemented yet. A previously
 used checkout refuses to proceed if its floor is missing or has a different
 identity; restore the correct `XDG_STATE_HOME` or a floor backup.
-Because local state is trusted, a format-2 checkout without a binding cannot
-detect a same-generation fork if its state directory points at another
-machine's floor at the same generation.
 
 ### Long manifest chains
 

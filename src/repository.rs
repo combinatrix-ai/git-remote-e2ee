@@ -182,7 +182,6 @@ struct CheckoutBinding {
 }
 
 const CHECKOUT_PROGRESS_FORMAT: u32 = 3;
-const CHECKOUT_PROGRESS_WITHOUT_BINDING_FORMAT: u32 = 2;
 
 /// A locked view of `.git/git-remote-e2ee/<root>/` in one checkout. Always
 /// acquired after the machine floor.
@@ -200,22 +199,14 @@ impl Checkout {
         let Some(progress) = read_json::<CheckoutProgress>(&self.progress_path())? else {
             return Ok((CheckoutProgress::default(), false));
         };
-        if !matches!(
-            progress.format_version,
-            CHECKOUT_PROGRESS_FORMAT | CHECKOUT_PROGRESS_WITHOUT_BINDING_FORMAT
-        ) {
+        if progress.format_version != CHECKOUT_PROGRESS_FORMAT {
             bail!(
                 "unsupported checkout progress format {}",
                 progress.format_version
             )
         }
-        if progress.format_version == CHECKOUT_PROGRESS_FORMAT && progress.binding.is_none() {
+        if progress.binding.is_none() {
             bail!("checkout progress format 3 has no floor binding")
-        }
-        if progress.format_version == CHECKOUT_PROGRESS_WITHOUT_BINDING_FORMAT
-            && progress.binding.is_some()
-        {
-            bail!("checkout progress format 2 unexpectedly has a floor binding")
         }
         Ok((progress, true))
     }
@@ -473,7 +464,6 @@ impl<S: Storage> EncryptedRepository<S> {
         let chain = self.read_current_chain(pinned.as_ref(), full_check)?;
         let chain = self.validate_current_chain(chain, pinned.as_ref(), full_check)?;
         let head = chain.first().context("manifest chain is empty")?;
-        floor.upgrade()?;
         floor.advance(ContinuityFloor::at(
             &head.id,
             &head.manifest,
@@ -522,7 +512,6 @@ impl<S: Storage> EncryptedRepository<S> {
         }
 
         let head = chain.first().context("manifest chain is empty")?;
-        floor.upgrade()?;
         floor.advance(ContinuityFloor::at(
             &head.id,
             &head.manifest,
@@ -549,8 +538,6 @@ impl<S: Storage> EncryptedRepository<S> {
         let read = || {
             if full_check {
                 self.current_chain_full()
-            } else if pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation) {
-                self.current_chain()
             } else {
                 self.current_chain_from_floor(pinned)
             }
@@ -559,17 +546,9 @@ impl<S: Storage> EncryptedRepository<S> {
             Ok(chain) => Ok(chain),
             Err(error) => {
                 if self.storage.refresh()? {
-                    read().map_err(|error| {
-                        legacy_floor_budget_error(
-                            error,
-                            pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation),
-                        )
-                    })
+                    read()
                 } else {
-                    Err(legacy_floor_budget_error(
-                        error,
-                        pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation),
-                    ))
+                    Err(error)
                 }
             }
         }
@@ -586,17 +565,9 @@ impl<S: Storage> EncryptedRepository<S> {
             Err(_error) if self.storage.refresh()? => {
                 let refreshed = if full_check {
                     self.current_chain_full()
-                } else if pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation) {
-                    self.current_chain()
                 } else {
                     self.current_chain_from_floor(pinned)
-                }
-                .map_err(|error| {
-                    legacy_floor_budget_error(
-                        error,
-                        pinned.is_some_and(ContinuityFloor::needs_genesis_revalidation),
-                    )
-                })?;
+                }?;
                 validate_pinned_head(&refreshed, pinned)?;
                 Ok(refreshed)
             }
@@ -690,7 +661,6 @@ impl<S: Storage> EncryptedRepository<S> {
         checkout: Option<&Checkout>,
         head: &OpenedState,
     ) -> Result<()> {
-        floor.upgrade()?;
         publication_failpoint("continuity-floor")?;
         floor.advance(ContinuityFloor::at(
             &head.id,
@@ -1649,7 +1619,6 @@ impl<S: Storage> EncryptedRepository<S> {
         let manifest = head.manifest.clone();
         self.storage
             .sync_head_parent_before_floor_advance(expected_id)?;
-        floor.upgrade()?;
         floor.advance(ContinuityFloor::at(
             &head.id,
             &head.manifest,
@@ -1832,7 +1801,6 @@ impl<S: Storage> EncryptedRepository<S> {
                             };
                             let floor_note = match durable {
                                 Ok(()) => {
-                                    floor_guard.upgrade()?;
                                     floor_guard.advance(ContinuityFloor::at(
                                         &head.id,
                                         &head.manifest,
@@ -1904,13 +1872,7 @@ impl<S: Storage> EncryptedRepository<S> {
             }
             Err(error) => {
                 if error.is::<BudgetExhausted>() {
-                    return Err(legacy_floor_budget_error(
-                        error,
-                        local_floor
-                            .as_ref()
-                            .is_some_and(ContinuityFloor::needs_genesis_revalidation),
-                    ))
-                    .context("bounded recovery discovery failed");
+                    return Err(error).context("bounded recovery discovery failed");
                 }
                 let (class, reason) = classify_recovery_error(&error);
                 report.classification = class;
@@ -2272,10 +2234,7 @@ impl<S: Storage> EncryptedRepository<S> {
         };
         let (manifest, policy_bytes) = match (&floor.anchor_manifest, &floor.anchor_policy) {
             (Some(manifest), Some(policy)) => (manifest, policy),
-            // An anchorless floor from an earlier release still pins its
-            // head; the caller checks that the genesis walk reaches it.
-            (None, None) => return self.current_chain(),
-            _ => bail!("continuity floor caches only part of its authenticated anchor"),
+            _ => bail!("continuity floor is missing its authenticated anchor"),
         };
         let policy = PolicyState::parse(policy_bytes)?;
         if manifest.repository_root != floor.repository_root
@@ -2812,48 +2771,17 @@ fn validate_checkout_progress_floor(
     progress: &CheckoutProgress,
     progress_exists: bool,
 ) -> Result<()> {
-    if !progress_exists || progress.format_version != CHECKOUT_PROGRESS_WITHOUT_BINDING_FORMAT {
+    if !progress_exists {
         return Ok(());
     }
     let floor = floor.context("previously used checkout has no continuity floor")?;
-    if !floor.needs_genesis_revalidation() && floor.upgraded_from_head_id.is_none() {
-        return Err(CheckoutFloorMismatch(format!(
-            "format-2 checkout progress has no binding for this format-3 floor; delete this checkout's {} to re-adopt it as a new checkout of this machine",
+    let binding = progress.binding.as_ref().ok_or_else(|| {
+        CheckoutFloorMismatch(format!(
+            "checkout progress has no floor binding; delete this checkout's {} only to re-adopt it as a new checkout of this machine",
             checkout.progress_path().display()
         ))
-        .into());
-    }
-    if let Some(imported_generation) = progress.imported_generation
-        && floor.generation < imported_generation
-    {
-        return Err(CheckoutFloorMismatch(format!(
-            "legacy checkout progress records imported generation {imported_generation}, but the machine floor is only at generation {}",
-            floor.generation
-        ))
-        .into());
-    }
-    if !floor.needs_genesis_revalidation()
-        && let (Some(imported_generation), Some(upgraded_from_generation)) =
-            (progress.imported_generation, floor.upgraded_from_generation)
-        && upgraded_from_generation < imported_generation
-    {
-        return Err(CheckoutFloorMismatch(format!(
-            "format-2 checkout progress records imported generation {imported_generation}, but this floor was upgraded from generation {upgraded_from_generation}; delete this checkout's {} only to re-adopt it as a new checkout of this machine",
-            checkout.progress_path().display()
-        ))
-        .into());
-    }
-    Ok(())
-}
-
-fn legacy_floor_budget_error(error: anyhow::Error, legacy_floor: bool) -> anyhow::Error {
-    if error.is::<BudgetExhausted>() && legacy_floor {
-        error.context(
-            "authenticating a legacy continuity floor from genesis exceeded the normal traversal budget; run git-e2ee bootstrap <target> --force-full-check",
-        )
-    } else {
-        error
-    }
+    })?;
+    validate_checkout_floor(floor, binding)
 }
 
 fn expected_verify_budget_error(error: anyhow::Error, expected_id: &str) -> anyhow::Error {
@@ -2901,7 +2829,7 @@ mod tests {
     use super::{
         EncryptedRepository, ForeignRepository, InvalidState, MAX_RECOVERY_BYTES,
         MissingStorageHead, NotActiveReader, ObjectUnavailable, RecoveryBudget, RecoveryClass,
-        RecoveryReport, Unsupported, classify_recovery_error, legacy_floor_budget_error,
+        RecoveryReport, Unsupported, classify_recovery_error,
     };
     use crate::crypto::KeyFile;
     use crate::error::BudgetExhausted;
@@ -3126,14 +3054,5 @@ mod tests {
             let error = error.context("read manifest");
             assert_eq!(classify_recovery_error(&error).0, expected, "{error:#}");
         }
-    }
-
-    #[test]
-    fn legacy_upgrade_budget_message_names_targeted_bootstrap() {
-        let error = legacy_floor_budget_error(
-            BudgetExhausted("manifest chain budget exhausted".to_owned()).into(),
-            true,
-        );
-        assert!(format!("{error:#}").contains("git-e2ee bootstrap <target> --force-full-check"));
     }
 }
