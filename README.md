@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/combinatrix-ai/git-remote-e2ee/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/combinatrix-ai/git-remote-e2ee/actions/workflows/ci.yml/badge.svg" /></a>
-  <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" /></a>
+  <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
   <img alt="Status: prototype" src="https://img.shields.io/badge/status-prototype-orange.svg" />
 </p>
 
@@ -252,5 +252,4 @@ selected files while keeping per-device keys and revocation.
 
 ## License
 
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or
-the [MIT License](LICENSE-MIT), at your option.
+Licensed under the [MIT License](LICENSE).
