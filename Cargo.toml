@@ -2,7 +2,7 @@
 name = "git-remote-e2ee"
 version = "0.2.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "End-to-end encrypted Git remote helper for untrusted storage"
 repository = "https://github.com/combinatrix-ai/git-remote-e2ee"
 homepage = "https://github.com/combinatrix-ai/git-remote-e2ee"
