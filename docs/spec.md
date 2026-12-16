@@ -374,6 +374,12 @@ within the 16 MiB manifest-object limit. The check uses the current padded
 reader count as an upper bound for the successor header. If the revocation
 cannot fit, the push MUST fail before publication with a clear capacity error.
 
+A Git-carrier publisher MUST keep the carrier tree, counting directories and
+files, at or below 100,000 entries. Publications other than a device
+revocation MUST NOT take it above 96,928 entries. The 3,072 remaining entries
+hold one revocation manifest of at most three entries for each of the 1,024
+lifetime device records. Readers do not enforce the lower bound.
+
 Genesis and policy-transition manifests MUST contain exactly one introduced
 policy. Ordinary writer manifests MUST contain none. The policy ID in the
 sealed header is SHA-256 of the exact policy object bytes. Verifiers MUST check

@@ -356,6 +356,11 @@ more bytes, and refs reduce the available space for other metadata.
   manifest and policy authenticates the chain from genesis once, checks that
   it reaches the pinned head, and rewrites the floor. If that walk exceeds the
   normal limits, run `bootstrap --force-full-check` on that device.
+- A Git carrier accepts pushes and new devices until its tree holds 96,928
+  entries. A typical push adds about four, so this is roughly 24,000 pushes.
+  Publications warn from 90,000 entries. After the limit, fetches and
+  `git-e2ee device-revoke` still work, but further pushes need a new repository
+  root. The directory backend has no such limit.
 - Tree-tag connectivity checks stop after 256 distinct tree roots or 4,000,000
   expanded entries per operation. Tree tags require Git 2.36 or newer.
 - Recovery discovery has fixed limits of 2,048 carrier commits, 256 distinct
