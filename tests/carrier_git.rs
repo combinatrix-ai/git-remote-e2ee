@@ -684,6 +684,97 @@ fn stale_carrier_views_on_one_machine_refresh_instead_of_reporting_rollback() {
     assert!(manifest.refs.contains_key("refs/heads/writer-b"));
 }
 
+fn carrier_entry_count(carrier: &Path) -> usize {
+    git(
+        carrier,
+        &["ls-tree", "-r", "-t", "--name-only", "refs/heads/main"],
+        false,
+    )
+    .lines()
+    .count()
+}
+
+/// Commits unrelated files until the carrier tree holds exactly `target` entries.
+fn fill_carrier_to(carrier: &Path, target: usize) {
+    let parent = remote_tip(carrier);
+    let mut stream = format!(
+        "blob\nmark :1\ndata 1\nx\ncommit refs/heads/main\n\
+         committer E2EE Git Test <git-remote-e2ee@example.invalid> 1 +0000\n\
+         data 1\nx\nfrom {parent}\n"
+    );
+    let directory = 1;
+    for index in 0..target - carrier_entry_count(carrier) - directory {
+        stream.push_str(&format!("M 100644 :1 filler/{index}\n"));
+    }
+    git_with_input(carrier, &["fast-import", "--quiet"], stream.as_bytes());
+    assert_eq!(carrier_entry_count(carrier), target);
+}
+
+#[test]
+fn a_full_carrier_refuses_pushes_and_new_devices_but_still_revokes() {
+    const ENTRIES_OPEN_TO_PUSHES: usize = 100_000 - 3 * 1024;
+    let temporary = tempfile::tempdir().unwrap();
+    let _cache = isolated_cache(&temporary);
+    let carrier = temporary.path().join("carrier.git");
+    let source = temporary.path().join("source");
+    init_source(&source, "first");
+    let source = GitRepository::open(&source).unwrap();
+    let owner = KeyFile::generate();
+    init_carrier(temporary.path(), &carrier, &owner);
+    let open = || {
+        EncryptedRepository::new(
+            GitStorage::open_trusted_local(carrier.to_str().unwrap()).unwrap(),
+            owner.clone(),
+            support::state_dir(),
+        )
+    };
+    let push = |branch: &str| {
+        open().push_ref(
+            &source,
+            branch,
+            RefChange::Update {
+                source: "refs/heads/main",
+                force: false,
+            },
+        )
+    };
+    let writer = DeviceRoles {
+        reader: true,
+        writer: true,
+        administrator: false,
+    };
+    let lost = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
+    open()
+        .add_device(lost.public_device().unwrap(), "lost", writer.clone())
+        .unwrap();
+    push("refs/heads/main").unwrap();
+    fill_carrier_to(&carrier, ENTRIES_OPEN_TO_PUSHES);
+    let full = remote_tip(&carrier);
+
+    let refused_push = push("refs/heads/extra").unwrap_err();
+    let another = KeyFile::generate_for_repository(owner.repository_root.clone()).unwrap();
+    let refused_device = open()
+        .add_device(another.public_device().unwrap(), "another", writer)
+        .unwrap_err();
+    for error in [refused_push, refused_device] {
+        assert!(
+            error.downcast_ref::<BudgetExhausted>().is_some()
+                && format!("{error:#}").contains("reserved for device revocation"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(remote_tip(&carrier), full);
+
+    open().revoke_device(&lost.device_id().unwrap()).unwrap();
+    let devices = open().list_devices().unwrap();
+    let revoked = devices
+        .iter()
+        .find(|device| device.public.device_id == lost.device_id().unwrap())
+        .unwrap();
+    assert!(!revoked.active());
+    assert!(carrier_entry_count(&carrier) <= ENTRIES_OPEN_TO_PUSHES + 3);
+}
+
 #[test]
 fn carrier_cache_fetches_only_new_objects() {
     let temporary = tempfile::tempdir().unwrap();

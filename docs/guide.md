@@ -13,15 +13,18 @@ The project builds two binaries:
 - `git-remote-e2ee`: the remote helper Git runs automatically for `e2ee::` URLs
 
 ```console
-cargo install --git https://github.com/combinatrix-ai/git-remote-e2ee
+cargo install --locked --git https://github.com/combinatrix-ai/git-remote-e2ee
 git-e2ee --help
 ```
+
+`--locked` builds the dependency versions recorded in `Cargo.lock`, which CI
+tests and checks for advisories. Without it, Cargo picks newer, untested ones.
 
 On AArch64 (Apple Silicon or 64-bit Arm Linux), the ChaCha20 dependency selects
 its NEON backend automatically, including for `cargo install --git` builds.
 Other architectures use the backend selected for their target.
 
-From a checkout, use `cargo install --path .` instead. Both binaries must be on
+From a checkout, use `cargo install --locked --path .` instead. Both binaries must be on
 `PATH` for Git to find the helper.
 
 ## Storage URLs
@@ -356,6 +359,13 @@ more bytes, and refs reduce the available space for other metadata.
   manifest and policy authenticates the chain from genesis once, checks that
   it reaches the pinned head, and rewrites the floor. If that walk exceeds the
   normal limits, run `bootstrap --force-full-check` on that device.
+- A Git carrier accepts pushes and new devices until its tree holds 96,928
+  entries. A typical push adds about four, so this is roughly 24,000 pushes.
+  Publications warn from 90,000 entries. After the limit, fetches and
+  `git-e2ee device-revoke` still work, but further pushes need a new repository
+  root. The directory backend has no such limit. Clients up to v0.2.0 do not
+  stop at 96,928 and can use up the space kept for revocation, so upgrade every
+  device that pushes.
 - Tree-tag connectivity checks stop after 256 distinct tree roots or 4,000,000
   expanded entries per operation. Tree tags require Git 2.36 or newer.
 - Recovery discovery has fixed limits of 2,048 carrier commits, 256 distinct

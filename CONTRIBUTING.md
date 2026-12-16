@@ -24,7 +24,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-CI runs the same three commands. The ignored power-cut harness is not part of
+CI runs the same three commands with `--locked`, and checks `Cargo.lock`
+against the RustSec advisories with `cargo deny check advisories`. The ignored power-cut harness is not part of
 the default run; its protocol, Windows commands, and durability limits are in
 [docs/durability.md](docs/durability.md).
 

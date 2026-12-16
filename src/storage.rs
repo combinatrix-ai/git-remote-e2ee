@@ -292,6 +292,12 @@ pub trait Storage {
             })
     }
 
+    /// Publishes a device revocation, which may use capacity the backend
+    /// withholds from every other publication.
+    fn publish_revocation_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        self.publish_head(expected, next)
+    }
+
     fn observe_head(&self) -> Result<HeadObservation> {
         let head_id = self.read_head()?;
         let bytes = head_id.as_deref().unwrap_or_default().as_bytes().to_vec();
@@ -863,6 +869,15 @@ const CARRIER_CHUNK_SIZE: usize = CARRIER_CHUNK_BYTES as usize;
 /// Bounds one object's `ls-tree` listing: a few hundred bytes per chunk entry.
 const MAX_CARRIER_LISTING_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CARRIER_INDEX_ENTRIES: u64 = 100_000;
+/// A revocation stores one single-chunk manifest: at most a fan-out directory,
+/// an object directory, and the chunk.
+const CARRIER_ENTRIES_PER_REVOCATION: u64 = 3;
+const _: () = assert!(MAX_MANIFEST_BYTES <= CARRIER_CHUNK_BYTES);
+/// Ordinary publications stop here, leaving room to revoke every device a
+/// policy can ever record.
+const MAX_ORDINARY_CARRIER_INDEX_ENTRIES: u64 = MAX_CARRIER_INDEX_ENTRIES
+    - CARRIER_ENTRIES_PER_REVOCATION * crate::policy::MAX_DEVICE_RECORDS as u64;
+const CARRIER_INDEX_WARNING_ENTRIES: u64 = 90_000;
 const MAX_CARRIER_INDEX_PATH_BYTES: u64 = 16 * 1024 * 1024;
 const CARRIER_ATTRIBUTES: &[u8] = b"* -delta\n";
 const CARRIER_STAGING_ATTRIBUTES: &[u8] = b"* -filter -text -ident -working-tree-encoding -eol\n";
@@ -897,6 +912,12 @@ pub struct GitStorage {
     poisoned: AtomicBool,
     manifest_listings: Mutex<Option<CarrierListingCache>>,
     pack_listings: Mutex<Option<CarrierListingCache>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationPurpose {
+    Ordinary,
+    Revocation,
 }
 
 struct CarrierListingCache {
@@ -1645,8 +1666,9 @@ impl GitStorage {
         expected: Option<String>,
         base_commit: &Option<String>,
         cache: &mut CarrierCache,
+        purpose: PublicationPurpose,
     ) -> std::result::Result<(String, HeadPublication), HeadPublicationFailure> {
-        let result = self.commit_and_push_head(next, expected, base_commit, cache);
+        let result = self.commit_and_push_head(next, expected, base_commit, cache, purpose);
         if let Err(error) = result {
             let restore = publication_failpoint("carrier-checkout-restore")
                 .and_then(|()| self.restore_checkout(base_commit));
@@ -1667,6 +1689,7 @@ impl GitStorage {
         expected: Option<String>,
         base_commit: &Option<String>,
         cache: &mut CarrierCache,
+        purpose: PublicationPurpose,
     ) -> std::result::Result<(String, HeadPublication), HeadPublicationFailure> {
         self.write_checkout_head(next, base_commit.is_none())?;
         let add_timer = trace::Span::new("carrier_git_add");
@@ -1676,10 +1699,18 @@ impl GitStorage {
         let commit_timer = trace::Span::new("carrier_git_commit");
         let objects = cache.path.join("objects");
         let tree = git_text_with_object_directory(self.root(), &objects, &["write-tree"])?;
-        ensure_carrier_index_budget(
+        let entries = ensure_carrier_index_budget(
             self.root(),
             &["ls-tree", "-r", "-t", "-z", "--name-only", &tree],
         )?;
+        if purpose == PublicationPurpose::Ordinary && entries > MAX_ORDINARY_CARRIER_INDEX_ENTRIES {
+            return Err(anyhow::Error::new(BudgetExhausted(format!(
+                "carrier tree would hold {entries} entries; everything past \
+                 {MAX_ORDINARY_CARRIER_INDEX_ENTRIES} is reserved for device revocation, so move \
+                 to a new repository root to keep publishing"
+            )))
+            .into());
+        }
         let mut commit_tree = vec!["commit-tree", "--no-gpg-sign", "-m", CARRIER_COMMIT_MESSAGE];
         if let Some(parent) = base_commit {
             commit_tree.extend(["-p", parent]);
@@ -1750,6 +1781,13 @@ impl GitStorage {
                 ),
             ));
         }
+        if entries >= CARRIER_INDEX_WARNING_ENTRIES {
+            let _ = writeln!(
+                std::io::stderr(),
+                "e2ee: warning: carrier tree holds {entries} entries and pushes stop at \
+                 {MAX_ORDINARY_CARRIER_INDEX_ENTRIES}; plan a move to a new repository root"
+            );
+        }
         let cache_update_error = if expected.is_some() {
             publication_failpoint("carrier-cache-update").err()
         } else {
@@ -1814,6 +1852,63 @@ impl GitStorage {
             fs::remove_file(root.join(path))?;
         }
         Ok(())
+    }
+
+    fn publish_head_for(
+        &self,
+        expected: Option<&str>,
+        next: &str,
+        purpose: PublicationPurpose,
+    ) -> HeadPublicationResult {
+        if let Err(error) = self.ensure_checkout_healthy() {
+            return Err(HeadPublicationFailure::Rejected(error));
+        }
+        validate_id(next)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?;
+        let mut cache = CarrierCache::lock(&self.remote, &self.branch)?;
+        let refresh_timer = trace::Span::new("carrier_cas_refresh");
+        let remote_tip = cache.refresh(&self.remote, &self.branch, self.trusted_local)?;
+        drop(refresh_timer);
+        let remote_head = remote_tip
+            .as_deref()
+            .map(|commit| {
+                let (_, head) = read_carrier_root_files_at(&cache.path, commit)?;
+                Ok::<_, anyhow::Error>(
+                    StoredHead::from_bounded(head).and_then(|stored| stored.head_id()),
+                )
+            })
+            .transpose()?
+            .flatten();
+        if remote_tip != state.base_commit {
+            return Err(CasConflict {
+                expected: expected.map(ToOwned::to_owned),
+                actual: remote_head,
+            }
+            .into());
+        }
+        let actual = self.local_head()?;
+        if actual.as_deref() != expected {
+            return Err(CasConflict {
+                expected: expected.map(ToOwned::to_owned),
+                actual,
+            }
+            .into());
+        }
+        if actual.is_none() {
+            self.refuse_foreign_branch(&state.base_commit)?;
+        }
+        let (new_commit, publication) = self.publish_checkout_head(
+            next,
+            expected.map(ToOwned::to_owned),
+            &state.base_commit,
+            &mut cache,
+            purpose,
+        )?;
+        state.base_commit = Some(new_commit);
+        Ok(publication)
     }
 }
 
@@ -1913,54 +2008,11 @@ impl Storage for GitStorage {
     }
 
     fn publish_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
-        if let Err(error) = self.ensure_checkout_healthy() {
-            return Err(HeadPublicationFailure::Rejected(error));
-        }
-        validate_id(next)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("carrier state lock poisoned"))?;
-        let mut cache = CarrierCache::lock(&self.remote, &self.branch)?;
-        let refresh_timer = trace::Span::new("carrier_cas_refresh");
-        let remote_tip = cache.refresh(&self.remote, &self.branch, self.trusted_local)?;
-        drop(refresh_timer);
-        let remote_head = remote_tip
-            .as_deref()
-            .map(|commit| {
-                let (_, head) = read_carrier_root_files_at(&cache.path, commit)?;
-                Ok::<_, anyhow::Error>(
-                    StoredHead::from_bounded(head).and_then(|stored| stored.head_id()),
-                )
-            })
-            .transpose()?
-            .flatten();
-        if remote_tip != state.base_commit {
-            return Err(CasConflict {
-                expected: expected.map(ToOwned::to_owned),
-                actual: remote_head,
-            }
-            .into());
-        }
-        let actual = self.local_head()?;
-        if actual.as_deref() != expected {
-            return Err(CasConflict {
-                expected: expected.map(ToOwned::to_owned),
-                actual,
-            }
-            .into());
-        }
-        if actual.is_none() {
-            self.refuse_foreign_branch(&state.base_commit)?;
-        }
-        let (new_commit, publication) = self.publish_checkout_head(
-            next,
-            expected.map(ToOwned::to_owned),
-            &state.base_commit,
-            &mut cache,
-        )?;
-        state.base_commit = Some(new_commit);
-        Ok(publication)
+        self.publish_head_for(expected, next, PublicationPurpose::Ordinary)
+    }
+
+    fn publish_revocation_head(&self, expected: Option<&str>, next: &str) -> HeadPublicationResult {
+        self.publish_head_for(expected, next, PublicationPurpose::Revocation)
     }
 
     fn observe_head(&self) -> Result<HeadObservation> {
@@ -2586,7 +2638,8 @@ fn create_carrier_checkout(
     Ok(())
 }
 
-fn ensure_carrier_index_budget(repo: &Path, args: &[&str]) -> Result<()> {
+/// Returns how many entries the listing holds.
+fn ensure_carrier_index_budget(repo: &Path, args: &[&str]) -> Result<u64> {
     let mut child = GitRepository::owned_work_tree(repo)
         .git()
         .args(args)
@@ -2622,7 +2675,7 @@ fn ensure_carrier_index_budget(repo: &Path, args: &[&str]) -> Result<()> {
     if !status?.success() {
         bail!("git carrier index listing failed")
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// `None` when `reference` names nothing; any other Git failure is an error.

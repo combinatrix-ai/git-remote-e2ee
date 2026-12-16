@@ -277,6 +277,7 @@ struct ManifestPublication<'a> {
     generation_key: &'a [u8; 32],
     authorization: ManifestAuthorization,
     manifest: Manifest,
+    is_revocation: bool,
 }
 
 fn warn_published_step(manifest_id: &str, failed_step: &str) {
@@ -971,7 +972,7 @@ impl<S: Storage> EncryptedRepository<S> {
     fn change_policy(
         &self,
         checkout_repo: Option<&GitRepository>,
-        floor_failure_is_error: bool,
+        is_revocation: bool,
         next_devices: impl FnOnce(&OpenedState) -> Result<Vec<DeviceRecord>>,
     ) -> Result<(String, String)> {
         let floor = self.lock_floor()?;
@@ -1000,9 +1001,10 @@ impl<S: Storage> EncryptedRepository<S> {
             generation_key: &next_key,
             authorization: ManifestAuthorization::PolicyTransition,
             manifest: next.clone(),
+            is_revocation,
         }) {
             Ok(committed) => committed,
-            Err(error) if floor_failure_is_error => {
+            Err(error) if is_revocation => {
                 let unknown_id = error
                     .downcast_ref::<PublicationUnknown>()
                     .map(|unknown| unknown.manifest_id.clone());
@@ -1021,7 +1023,7 @@ impl<S: Storage> EncryptedRepository<S> {
         let head = match committed.record_floor(&floor, &next, floor_policy) {
             Ok(head) => head,
             Err(error) => {
-                if floor_failure_is_error {
+                if is_revocation {
                     return Err(RevocationRecoveryNeeded::generic(
                         committed.id,
                         RevocationRecoveryKind::ContinuityFloorNotSaved,
@@ -1261,6 +1263,7 @@ impl<S: Storage> EncryptedRepository<S> {
             generation_key: &next_key,
             authorization: ManifestAuthorization::Writer,
             manifest: next.clone(),
+            is_revocation: false,
         })?;
         let head = match committed.record_floor(floor, &next, floor_policy) {
             Ok(head) => head,
@@ -2512,6 +2515,7 @@ impl<S: Storage> EncryptedRepository<S> {
             generation_key,
             authorization,
             manifest,
+            is_revocation,
         } = publication;
         let candidate_generation = manifest.generation;
         let parent_id = previous.map(|state| state.id.as_str());
@@ -2524,7 +2528,12 @@ impl<S: Storage> EncryptedRepository<S> {
             manifest,
         )?;
         let _cas_timer = trace::Span::new("manifest_compare_and_swap_publish");
-        match self.storage.publish_head(parent_id, &id) {
+        let published = if is_revocation {
+            self.storage.publish_revocation_head(parent_id, &id)
+        } else {
+            self.storage.publish_head(parent_id, &id)
+        };
+        match published {
             Ok(publication) => Ok(CommittedManifest {
                 id,
                 publication,
