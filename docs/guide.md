@@ -13,15 +13,18 @@ The project builds two binaries:
 - `git-remote-e2ee`: the remote helper Git runs automatically for `e2ee::` URLs
 
 ```console
-cargo install --git https://github.com/combinatrix-ai/git-remote-e2ee
+cargo install --locked --git https://github.com/combinatrix-ai/git-remote-e2ee
 git-e2ee --help
 ```
+
+`--locked` builds the dependency versions recorded in `Cargo.lock`, which CI
+tests and checks for advisories. Without it, Cargo picks newer, untested ones.
 
 On AArch64 (Apple Silicon or 64-bit Arm Linux), the ChaCha20 dependency selects
 its NEON backend automatically, including for `cargo install --git` builds.
 Other architectures use the backend selected for their target.
 
-From a checkout, use `cargo install --path .` instead. Both binaries must be on
+From a checkout, use `cargo install --locked --path .` instead. Both binaries must be on
 `PATH` for Git to find the helper.
 
 ## Storage URLs

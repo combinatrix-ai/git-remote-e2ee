@@ -119,7 +119,7 @@ Install from source (a Rust toolchain is required). This installs both
 `e2ee::` URLs. Both must be on `PATH`.
 
 ```console
-cargo install --git https://github.com/combinatrix-ai/git-remote-e2ee
+cargo install --locked --git https://github.com/combinatrix-ai/git-remote-e2ee
 ```
 
 Use an empty GitHub repository as encrypted storage and push an existing
