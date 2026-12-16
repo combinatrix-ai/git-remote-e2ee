@@ -279,6 +279,11 @@ parent-directory sync path. Its stable `continuity.json.lock` sibling is held
 from validation through advancement. Floor writes are monotonic: a lower
 generation is ignored and a different head at the same generation is a fork.
 
+Before pinning a head it has not pinned yet, the client calls the storage
+contract's `sync_head_parent_before_floor_advance`. Directory storage flushes
+the directory holding `HEAD`, because a reader can see a renamed `HEAD` that
+the writer has not flushed. Carrier Git has nothing to flush.
+
 Storage alone still cannot prevent:
 
 - a fresh client receiving an old valid chain without an invitation checkpoint;

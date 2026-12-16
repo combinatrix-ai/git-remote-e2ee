@@ -695,6 +695,14 @@ It rejects rollback, a non-descendant manifest, policy rollback/sideways
 movement, root substitution, and generation gaps. Floor updates are serialized
 and monotonic across concurrent processes.
 
+A client that observes a head other than its pinned one MUST ask storage to
+make that head durable before pinning it. Otherwise a power cut that undoes
+another process's unflushed publication leaves the floor ahead of storage, and
+the client rejects the restored head as a rollback. If the request fails, the
+client warns and pins the head anyway, because leaving the floor behind would
+let storage replay an older head. `verify --expect` fails instead, and
+`recover` reports the failure without advancing the floor.
+
 Each checkout additionally records, in its progress file, the floor
 identifier and the last head it authenticated. A checkout that has progress but
 finds no floor, a floor with another identifier, or a floor older than its
