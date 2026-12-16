@@ -464,12 +464,29 @@ impl<S: Storage> EncryptedRepository<S> {
         let chain = self.read_current_chain(pinned.as_ref(), full_check)?;
         let chain = self.validate_current_chain(chain, pinned.as_ref(), full_check)?;
         let head = chain.first().context("manifest chain is empty")?;
+        self.sync_before_pinning(pinned.as_ref(), &head.id);
         floor.advance(ContinuityFloor::at(
             &head.id,
             &head.manifest,
             head.policy.to_bytes()?,
         ))?;
         Ok(chain)
+    }
+
+    /// A power cut can undo a head that another process renamed into place but
+    /// had not flushed. Pinning it first would leave this machine rejecting the
+    /// restored head as a rollback. The head is pinned even when the flush
+    /// fails: skipping the pin would let storage replay an older head unnoticed.
+    fn sync_before_pinning(&self, pinned: Option<&ContinuityFloor>, head_id: &str) {
+        if pinned.is_some_and(|floor| floor.head_id == head_id) {
+            return;
+        }
+        if let Err(error) = self.storage.sync_head_parent_before_floor_advance(head_id) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "e2ee: warning: pinned a storage head that may not survive a power cut: {error:#}"
+            );
+        }
     }
 
     fn checkout_chain_for(
@@ -512,6 +529,7 @@ impl<S: Storage> EncryptedRepository<S> {
         }
 
         let head = chain.first().context("manifest chain is empty")?;
+        self.sync_before_pinning(pinned.as_ref(), &head.id);
         floor.advance(ContinuityFloor::at(
             &head.id,
             &head.manifest,
