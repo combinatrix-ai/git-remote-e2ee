@@ -213,9 +213,10 @@ A streamed listing limits carrier tree traversal and each index to 100,000
 entries and 16 MiB of path bytes before `read-tree` or publication. Tree entries
 include directories, so even compact trees with no files are bounded. Pushes
 and device additions stop at 96,928 entries; the rest is reserved so that every
-device can still be revoked. The host and modified clients can ignore the
-reserve, so it protects against ordinary growth, not against a malicious writer
-filling the tree.
+device can still be revoked. Only the publishing client enforces the
+reserve. The host, modified clients, and v0.2.0 and earlier can ignore it, so it
+protects against ordinary growth once every writer has upgraded, not against a
+malicious writer filling the tree.
 Carrier object reads stream blobs through `git cat-file --batch`; publication
 stages only the new chunk paths and `HEAD` with a NUL-delimited path list, so
 Git does not scan the complete carrier tree. The temporary index keeps
