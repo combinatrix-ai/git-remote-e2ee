@@ -7,9 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{EncryptedRepository, PushMode, RefChange, RefOutcome, RefPush};
-use git_remote_e2ee::storage::Storage;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::repository::{EncryptedRepository, PushMode, RefChange, RefOutcome, RefPush};
+use git_e2ee::storage::Storage;
 
 /// The `XDG_STATE_HOME` that Git commands running the helper must see.
 pub fn state_home() -> &'static Path {

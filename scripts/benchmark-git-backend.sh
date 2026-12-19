@@ -197,7 +197,7 @@ if [[ ! -k $gpg_home_root ]] || [[ $tmp_owner != 0 && ! -O $gpg_home_root ]]; th
   echo "the system temporary directory must be sticky and owned by root or this user" >&2
   exit 2
 fi
-gpg_agent_socket_path="$gpg_home_root/git-remote-e2ee-gnupg.XXXXXX/S.gpg-agent"
+gpg_agent_socket_path="$gpg_home_root/git-e2ee-gnupg.XXXXXX/S.gpg-agent"
 if (( ${#gpg_agent_socket_path} >= 90 )); then
   echo "the canonical /tmp path is too long for a GnuPG agent socket: $gpg_home_root" >&2
   exit 2
@@ -207,7 +207,7 @@ if [[ ${BENCH_SKIP_BUILD:-0} != 1 ]]; then
   cargo build --release --bins --manifest-path "$project_root/Cargo.toml"
 fi
 git_e2ee="$project_root/target/release/git-e2ee"
-[[ -x $git_e2ee && -x $project_root/target/release/git-remote-e2ee ]] || {
+[[ -x $git_e2ee && -x $project_root/target/release/git-remote-git-e2ee ]] || {
   echo "release helper binaries are missing under target/release" >&2
   exit 1
 }
@@ -215,7 +215,7 @@ git_e2ee="$project_root/target/release/git-e2ee"
 if [[ ${BENCH_TRACE:-0} == 1 ]]; then
   export GIT_REMOTE_E2EE_TRACE=1
 fi
-work=$(mktemp -d "$work_parent/git-remote-e2ee-bench.XXXXXX")
+work=$(mktemp -d "$work_parent/git-e2ee-bench.XXXXXX")
 export XDG_STATE_HOME="$work/xdg-state" XDG_CONFIG_HOME="$work/xdg-config"
 work=$(cd "$work" && pwd -P)
 chmod 700 "$work"
@@ -225,7 +225,7 @@ active_gpg_home=
 cleanup_gpg_home() {
   local path=$1
   case "$path" in
-    "$gpg_home_root"/git-remote-e2ee-gnupg.*)
+    "$gpg_home_root"/git-e2ee-gnupg.*)
       if [[ $(cd "$(dirname "$path")" && pwd -P) == "$gpg_home_root" && -d $path && ! -L $path ]]; then
         rm -rf "$path"
       else
@@ -241,7 +241,7 @@ cleanup() {
   fi
   if [[ -n $helper_dir ]]; then
     case $helper_dir in
-      "$gpg_home_root"/git-remote-e2ee-helper.*)
+      "$gpg_home_root"/git-e2ee-helper.*)
         if [[ $(cd "$(dirname "$helper_dir")" && pwd -P) == "$gpg_home_root" && -d $helper_dir && ! -L $helper_dir ]]; then
           rm -rf "$helper_dir"
         else
@@ -264,7 +264,7 @@ cleanup() {
     active_gpg_home=
   fi
   case "$work" in
-    "$work_parent"/git-remote-e2ee-bench.*)
+    "$work_parent"/git-e2ee-bench.*)
       if [[ $(cd "$(dirname "$work")" && pwd -P) == "$work_parent" && ! -L $work ]]; then
         rm -rf "$work"
       else
@@ -279,7 +279,7 @@ trap cleanup EXIT
 # The cache worktree can be edited without changing its pinned HEAD. Extract
 # only the authenticated helper blob into a private directory under the
 # trusted sticky /tmp, even when the benchmark data uses a custom work parent.
-helper_dir=$(mktemp -d "$gpg_home_root/git-remote-e2ee-helper.XXXXXX")
+helper_dir=$(mktemp -d "$gpg_home_root/git-e2ee-helper.XXXXXX")
 chmod 700 "$helper_dir"
 GIT_NO_LAZY_FETCH=1 git -C "$gcrypt_checkout" cat-file blob \
   "$gcrypt_revision:git-remote-gcrypt" >"$helper_dir/git-remote-gcrypt"
@@ -376,7 +376,7 @@ measure() {
     return 1
   fi
   if [[ ${BENCH_TRACE:-0} == 1 && $label == *e2ee* ]]; then
-    awk -v phase="$label" '/^git-remote-e2ee trace / {
+    awk -v phase="$label" '/^git-e2ee trace / {
       printf "benchmark_trace phase=%s %s\n", phase, $0
     }' "$error" >&2
   fi
@@ -427,7 +427,7 @@ run_round() {
   e2ee_fresh="$round_dir/e2ee-returning"
   cache_push="$round_dir/cache/push"
   cache_returning="$round_dir/cache/returning"
-  gpg_home=$(mktemp -d "$gpg_home_root/git-remote-e2ee-gnupg.XXXXXX")
+  gpg_home=$(mktemp -d "$gpg_home_root/git-e2ee-gnupg.XXXXXX")
   active_gpg_home=$gpg_home
 
   export GNUPGHOME="$gpg_home"
@@ -480,13 +480,13 @@ run_round() {
   "$git_e2ee" keygen --output "$key_directory" >/dev/null 2>&1
   "$git_e2ee" keygen --output "$key_carrier" >/dev/null 2>&1
   gcrypt_url="gcrypt::file://$gcrypt_git#gcrypt-carrier"
-  e2ee_url="e2ee::trusted-local:$carrier_git"
+  e2ee_url="git-e2ee::trusted-local:$carrier_git"
 
   git -C "$source_work" remote add plain-local "file://$bare_local"
   git -C "$source_work" remote add gcrypt-directory "gcrypt::$gcrypt_dir"
   git -C "$source_work" remote add plain-git "file://$plain_git"
   git -C "$source_work" remote add gcrypt-git "$gcrypt_url"
-  git -C "$source_work" remote add e2ee-directory "e2ee::dir:$round_dir/e2ee-directory"
+  git -C "$source_work" remote add e2ee-directory "git-e2ee::dir:$round_dir/e2ee-directory"
   git -C "$source_work" remote add e2ee-carrier "$e2ee_url"
 
   for remote_name in gcrypt-directory gcrypt-git; do
@@ -496,7 +496,7 @@ run_round() {
   done
   git -C "$source_work" config remote.e2ee-directory.e2ee-key "$key_directory"
   git -C "$source_work" config remote.e2ee-carrier.e2ee-key "$key_carrier"
-  (cd "$round_dir" && "$git_e2ee" init "e2ee::dir:$round_dir/e2ee-directory" --key "$key_directory" >/dev/null)
+  (cd "$round_dir" && "$git_e2ee" init "git-e2ee::dir:$round_dir/e2ee-directory" --key "$key_directory" >/dev/null)
   (cd "$round_dir" && env "GIT_REMOTE_E2EE_CACHE_DIR=$cache_push" \
     "$git_e2ee" init "$e2ee_url" --key "$key_carrier" >/dev/null)
 

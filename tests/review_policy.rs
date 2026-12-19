@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::policy::{DeviceRecord, DeviceRoles, PolicyState};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::policy::{DeviceRecord, DeviceRoles, PolicyState};
 
 fn git(global_config: &Path, args: &[&str]) -> Output {
     Command::new("git")
@@ -78,7 +78,7 @@ fn non_owner_init_publishes_and_pins_nothing() {
         (
             "directory",
             format!(
-                "e2ee::dir:{}",
+                "git-e2ee::dir:{}",
                 temporary.path().join("directory-store").display()
             ),
             Some(temporary.path().join("directory-store")),
@@ -86,7 +86,7 @@ fn non_owner_init_publishes_and_pins_nothing() {
         (
             "carrier",
             format!(
-                "e2ee::trusted-local:{}",
+                "git-e2ee::trusted-local:{}",
                 temporary.path().join("carrier.git").display()
             ),
             None,

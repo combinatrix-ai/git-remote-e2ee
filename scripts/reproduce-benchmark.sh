@@ -190,7 +190,7 @@ case $filesystem in
     ;;
 esac
 
-cache_default=${XDG_CACHE_HOME:-${HOME:?HOME must be set}/.cache}/git-remote-e2ee-bench
+cache_default=${XDG_CACHE_HOME:-${HOME:?HOME must be set}/.cache}/git-e2ee-bench
 cache_dir=${BENCH_CACHE_DIR:-$cache_default}
 mkdir -p "$cache_dir"
 cache_dir=$(cd "$cache_dir" && pwd -P)
@@ -509,7 +509,7 @@ summary_file="$results_dir/summary.md"
 {
   printf '# Benchmark summary\n\n'
   printf 'Medians across %s fresh round(s). Tiny commit and update rows cover %s commit(s) per round.\n\n' "$rounds" "$tiny_commits"
-  printf '| | Plain Git | `git-remote-gcrypt` | `git-remote-e2ee` |\n'
+  printf '| | Plain Git | `git-remote-gcrypt` | `git-e2ee` |\n'
   printf '|---|---:|---:|---:|\n'
   printf '| Initial encryption (to a local directory) | %s | %s | %s |\n' \
     "$(format_initial_time "$(metric plain initial_encryption all 4)")" \

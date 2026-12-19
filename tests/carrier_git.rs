@@ -1,4 +1,4 @@
-use git_remote_e2ee::gitcmd::GitRepository;
+use git_e2ee::gitcmd::GitRepository;
 mod support;
 use support::PushRef;
 
@@ -12,15 +12,15 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use git_remote_e2ee::crypto::{KeyFile, object_id, random_key};
-use git_remote_e2ee::error::BudgetExhausted;
-use git_remote_e2ee::manifest::{
+use git_e2ee::crypto::{KeyFile, object_id, random_key};
+use git_e2ee::error::BudgetExhausted;
+use git_e2ee::manifest::{
     Manifest, ManifestAuthorization, open_manifest, peek_manifest_header, seal_manifest,
     unwrap_generation_key, wrap_predecessor_key,
 };
-use git_remote_e2ee::policy::{DeviceRoles, PolicyState};
-use git_remote_e2ee::repository::{EncryptedRepository, PushRejection, RecoveryClass, RefChange};
-use git_remote_e2ee::storage::{CasConflict, GitStorage, ObjectKind, Storage};
+use git_e2ee::policy::{DeviceRoles, PolicyState};
+use git_e2ee::repository::{EncryptedRepository, PushRejection, RecoveryClass, RefChange};
+use git_e2ee::storage::{CasConflict, GitStorage, ObjectKind, Storage};
 
 static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -344,7 +344,7 @@ fn create_writer_successor(
 }
 
 fn add_helper_to_path(command: &mut Command) {
-    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
+    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
     let mut paths = vec![helper.parent().unwrap().to_path_buf()];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     command
@@ -367,7 +367,7 @@ fn carrier_git_supports_native_push_and_clone_without_plaintext() {
     key.write_new(&key_path).unwrap();
     init_carrier(temporary.path(), &carrier, &key);
 
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     git(&source, &["remote", "add", "private", &url], false);
     git(
         &source,
@@ -437,7 +437,7 @@ fn carrier_git_supports_tags_and_ref_deletion() {
     key.write_new(&key_path).unwrap();
     init_carrier(temporary.path(), &carrier, &key);
 
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     git(&source, &["remote", "add", "private", &url], false);
     git(
         &source,
@@ -1080,7 +1080,7 @@ fn native_fetch_rejects_outer_carrier_rollback() {
         ],
         false,
     );
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     git(&source, &["remote", "add", "private", &url], false);
     git(
         &source,
@@ -1754,7 +1754,7 @@ fn carrier_root_holds_exactly_the_v9_layout() {
     let key = KeyFile::generate();
     key.write_new(&key_path).unwrap();
     init_carrier(temporary.path(), &carrier, &key);
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     push_through_helper(&source, &url, &key_path, temporary.path());
 
     let entries = git(
@@ -1785,7 +1785,7 @@ fn carrier_root_holds_exactly_the_v9_layout() {
     assert_eq!(blob(".gitattributes"), b"* -delta\n");
     let readme = String::from_utf8(blob("README.md")).unwrap();
     assert!(readme.starts_with("# Encrypted Git repository\n\nThis branch holds"));
-    assert!(readme.contains("git -c e2ee.key=<your device key> clone e2ee::"));
+    assert!(readme.contains("git -c e2ee.key=<your device key> clone git-e2ee::"));
     assert!(
         !git(
             &carrier,
@@ -1819,7 +1819,7 @@ fn carrier_format_mismatch_names_the_found_format() {
     let error = read_error();
     assert!(
         error.contains(&format!(
-            "storage at {} uses format 10; this git-remote-e2ee reads format 9",
+            "storage at {} uses format 10; this git-e2ee reads format 9",
             carrier.display()
         )),
         "{error}"
@@ -1830,7 +1830,7 @@ fn carrier_format_mismatch_names_the_found_format() {
     });
     let error = read_error();
     assert!(
-        error.contains("uses format 5 or earlier; this git-remote-e2ee reads format 9"),
+        error.contains("uses format 5 or earlier; this git-e2ee reads format 9"),
         "{error}"
     );
 }
@@ -1860,7 +1860,7 @@ fn carrier_branch_fragment_selects_the_branch_through_the_helper() {
     .initialize("owner")
     .unwrap();
 
-    let url = format!("e2ee::trusted-local:{location}");
+    let url = format!("git-e2ee::trusted-local:{location}");
     push_through_helper(&source, &url, &key_path, temporary.path());
     assert_success(
         helper_command(temporary.path(), temporary.path())
@@ -2183,7 +2183,7 @@ fn storage_failure_in_a_helper_push_batch_publishes_none_of_its_refs() {
     let key = KeyFile::generate();
     key.write_new(&key_path).unwrap();
     init_carrier(temporary.path(), &carrier, &key);
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     push_through_helper(&source, &url, &key_path, temporary.path());
 
     let marker = temporary.path().join("reject-once");

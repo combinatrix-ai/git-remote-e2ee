@@ -35,7 +35,7 @@ The storage row measures logical growth on the local bare remote.
 [Medians](benchmarks/2026-12-04/medians.tsv) ·
 [Environment and pinned revisions](benchmarks/2026-12-04/environment.json)
 
-| | Plain Git | `git-remote-gcrypt` | `git-remote-e2ee` |
+| | Plain Git | `git-remote-gcrypt` | `git-e2ee` |
 |---|---:|---:|---:|
 | Initial encryption (to a local directory) | 29.2 s | 10.9 s | 7.9 s |
 | Initial push | 28.6 s | 37.0 s | 23.6 s |
@@ -56,7 +56,7 @@ uncommitted changes, on an Apple M1 Pro (10 cores) with 32 GiB RAM,
 macOS 26.5.2, Git 2.55.0, and Homebrew Rust 1.98.0. The machine was otherwise
 lightly loaded. The runner's `summary.md`:
 
-| | Plain Git | `git-remote-gcrypt` | `git-remote-e2ee` |
+| | Plain Git | `git-remote-gcrypt` | `git-e2ee` |
 |---|---:|---:|---:|
 | Initial encryption (to a local directory) | 28.6 s | 11.0 s | 8.1 s |
 | Initial push | 28.4 s | 36.6 s | 22.9 s |
@@ -75,7 +75,7 @@ The same runner at e2ee `971894a` on an Apple M1 Max with 64 GiB RAM,
 macOS 27.0, and Git 2.56.0. That machine was shared with other work during the
 run (load average about 7-16 on 10 cores). The ordering is identical:
 
-| | Plain Git | `git-remote-gcrypt` | `git-remote-e2ee` |
+| | Plain Git | `git-remote-gcrypt` | `git-e2ee` |
 |---|---:|---:|---:|
 | Initial encryption (to a local directory) | 30.3 s | 12.0 s | 8.9 s |
 | Initial push | 30.3 s | 37.6 s | 23.9 s |
@@ -94,7 +94,7 @@ The sections below record earlier runs and the investigation that led here.
 
 This compares plain Git over `file://` with `--no-local`, `git-remote-gcrypt`
 using its Git backend (`gcrypt::file://...`), and E2EE using its carrier-Git
-backend (the current script uses `e2ee::trusted-local:/...`). Initial encryption
+backend (the current script uses `git-e2ee::trusted-local:/...`). Initial encryption
 is a separate local backend baseline: plain Git pushes to a local bare
 repository, while gcrypt and E2EE use their local-directory backends.
 
@@ -255,7 +255,7 @@ generation command are unchanged.
 #### End-user `cargo install` verification (2026-10-03)
 
 I built the pushed `64ae6e4` revision using `cargo install --git
-https://github.com/combinatrix-ai/git-remote-e2ee --branch readme-rewrite`
+https://github.com/combinatrix-ai/git-e2ee --branch readme-rewrite`
 from outside the checkout, with an isolated temporary `CARGO_HOME` and no
 `RUSTFLAGS`. The exact invocation also used `--root <temporary-root> --force
 git-remote-e2ee` to isolate the installation. Cargo resolved
@@ -283,7 +283,7 @@ Three rounds, five tiny commits each. `TMPDIR=/var/tmp` was set by hand
 because that runner revision still defaulted to the container's tmpfs `/tmp`;
 later revisions default to `/var/tmp` on Linux.
 
-| | Plain Git | `git-remote-gcrypt` | `git-remote-e2ee` |
+| | Plain Git | `git-remote-gcrypt` | `git-e2ee` |
 |---|---:|---:|---:|
 | Initial encryption (to a local directory) | 82.7 s | 22.8 s | 24.2 s |
 | Initial push | 81.1 s | 82.8 s | 64.1 s |
@@ -573,7 +573,7 @@ fetch now goes through the continuity floor, and the benchmark scripts use the
 native helper only. The numbers below are kept as recorded.) The direct
 `git-e2ee push` had no clone-local continuity pin, so it deliberately validated
 the complete 100-generation chain on every push. It took 3.12--3.54 seconds in
-this run. Normal Git usage goes through `git-remote-e2ee`; set
+this run. Normal Git usage goes through `git-remote-git-e2ee`; set
 `BENCH_E2EE_PUSH_MODE=native` to benchmark that path. Its first push after 99
 unobserved membership changes spent 3.25 seconds catching its continuity pin
 up once. Later steady-state pushes were:
@@ -683,7 +683,7 @@ local-filesystem backend, which its own documentation identifies as an
 efficient backend. It does **not** represent the Git backend measured above;
 these older numbers cannot establish what gcrypt sends to a Git-hosted remote.
 
-| Metric | Plain Git | `git-remote-gcrypt` | `git-remote-e2ee` |
+| Metric | Plain Git | `git-remote-gcrypt` | `git-e2ee` |
 |---|---:|---:|---:|
 | Initial push | 30.51 s | 12.26 s | 13.78 s |
 | Initial push peak RSS | 1,301 MiB | 1,006 MiB | 1,331 MiB |

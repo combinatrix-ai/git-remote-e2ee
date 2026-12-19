@@ -9,9 +9,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::{CARRIER_CHUNK_BYTES, GitStorage, ObjectKind, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::repository::EncryptedRepository;
+use git_e2ee::storage::{CARRIER_CHUNK_BYTES, GitStorage, ObjectKind, Storage};
 
 fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")

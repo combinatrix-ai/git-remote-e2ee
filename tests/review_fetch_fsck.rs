@@ -5,9 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::repository::EncryptedRepository;
+use git_e2ee::storage::FilesystemStorage;
 
 fn git_output(repo: &Path, args: &[&str], global_config: &Path, with_helper: bool) -> Output {
     let mut command = Command::new("git");
@@ -18,7 +18,7 @@ fn git_output(repo: &Path, args: &[&str], global_config: &Path, with_helper: boo
         .env("GIT_CONFIG_GLOBAL", global_config)
         .env("GIT_CONFIG_NOSYSTEM", "1");
     if with_helper {
-        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
+        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
         let mut paths = vec![helper.parent().unwrap().to_path_buf()];
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         command
@@ -62,7 +62,7 @@ fn configure_remote(repo: &Path, name: &str, url: &str, global_config: &Path) {
 }
 
 fn configure_e2ee_remote(repo: &Path, storage: &Path, key_path: &Path, global_config: &Path) {
-    let url = format!("e2ee::dir:{}", storage.display());
+    let url = format!("git-e2ee::dir:{}", storage.display());
     configure_remote(repo, "private", &url, global_config);
     git(
         repo,

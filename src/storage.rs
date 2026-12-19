@@ -402,18 +402,18 @@ const STORAGE_FORMAT_PREFIX: &str = "git-remote-e2ee storage ";
 const MAX_STORAGE_FORMAT_BYTES: u64 = 256;
 
 /// Plaintext notice at the storage root. It discloses nothing beyond the
-/// fact that the storage holds a git-remote-e2ee repository.
+/// fact that the storage holds a git-e2ee repository.
 fn storage_readme(subject: &str) -> String {
     format!(
         "# Encrypted Git repository
 
 {subject} holds an end-to-end encrypted Git repository managed by
-git-remote-e2ee (https://github.com/combinatrix-ai/git-remote-e2ee).
+git-e2ee (https://github.com/combinatrix-ai/git-e2ee).
 Its contents are ciphertext. Do not edit, rename, or delete files here.
 
-To clone it, install git-remote-e2ee and run:
+To clone it, install git-e2ee and run:
 
-    git -c e2ee.key=<your device key> clone e2ee::<this repository's URL>
+    git -c e2ee.key=<your device key> clone git-e2ee::<this repository's URL>
 "
     )
 }
@@ -437,7 +437,7 @@ fn check_storage_format(location: &str, format: Option<&[u8]>, head_present: boo
         }
     };
     bail!(Unsupported(format!(
-        "storage at {} uses format {}; this git-remote-e2ee reads format {}",
+        "storage at {} uses format {}; this git-e2ee reads format {}",
         redact_carrier_address(location),
         safe_diagnostic(&found),
         crate::FORMAT_VERSION
@@ -893,8 +893,8 @@ const CARRIER_ROOT_ENTRIES: [&str; 6] = [
     "manifests",
     "packs",
 ];
-const CARRIER_COMMIT_MESSAGE: &str = "git-remote-e2ee storage update";
-const CARRIER_IDENTITY: (&str, &str) = ("git-remote-e2ee", "git-remote-e2ee@invalid");
+const CARRIER_COMMIT_MESSAGE: &str = "git-e2ee storage update";
+const CARRIER_IDENTITY: (&str, &str) = ("git-e2ee", "git-e2ee@invalid");
 /// Format 4 kept its storage under `e2ee/` on this fixed branch.
 const FORMAT_4_BRANCH: &str = "git-remote-e2ee";
 
@@ -1234,7 +1234,7 @@ impl GitStorage {
             bail!("Git remote-helper syntax is not allowed for a carrier")
         } else if crate::url::is_local_git_carrier(remote) {
             bail!(
-                "local Git carrier requires e2ee::trusted-local:/absolute/path; use e2ee::dir:/path for untrusted local storage"
+                "local Git carrier requires git-e2ee::trusted-local:/absolute/path; use git-e2ee::dir:/path for untrusted local storage"
             )
         } else if !crate::url::has_supported_git_scheme(remote) {
             bail!("unsupported Git carrier URL scheme")
@@ -1247,7 +1247,7 @@ impl GitStorage {
         let mut base_commit = cache.refresh(remote, branch, trusted_local)?;
         drop(fetch_timer);
         let mut checkout = tempfile::Builder::new()
-            .prefix("git-remote-e2ee-carrier-")
+            .prefix("git-e2ee-carrier-")
             .tempdir()?;
         let checkout_timer = trace::Span::new("carrier_checkout_create");
         if let Err(error) =
@@ -1260,7 +1260,7 @@ impl GitStorage {
             cache.rebuild()?;
             base_commit = cache.refresh(remote, branch, trusted_local)?;
             checkout = tempfile::Builder::new()
-                .prefix("git-remote-e2ee-carrier-")
+                .prefix("git-e2ee-carrier-")
                 .tempdir()?;
             create_carrier_checkout(checkout.path(), &cache.path, remote, branch, &base_commit)
                 .context("create carrier checkout after rebuilding corrupt cache")?;
@@ -1339,7 +1339,7 @@ impl GitStorage {
                 Bounded::Absent
             ) {
                 bail!(Unsupported(format!(
-                    "branch {} of {} holds format 4 storage; this git-remote-e2ee reads format {}",
+                    "branch {} of {} holds format 4 storage; this git-e2ee reads format {}",
                     self.branch,
                     redact_carrier_address(&self.remote),
                     crate::FORMAT_VERSION
@@ -1347,7 +1347,7 @@ impl GitStorage {
             }
             if self.format_4_branch {
                 bail!(Unsupported(format!(
-                    "{remote} has no storage on branch {branch}, but its branch {FORMAT_4_BRANCH} holds format 4 storage; this git-remote-e2ee reads format {}. Migrate that storage to format {0} and delete the branch before using this remote",
+                    "{remote} has no storage on branch {branch}, but its branch {FORMAT_4_BRANCH} holds format 4 storage; this git-e2ee reads format {}. Migrate that storage to format {0} and delete the branch before using this remote",
                     crate::FORMAT_VERSION,
                     remote = redact_carrier_address(&self.remote),
                     branch = self.branch,
@@ -2809,7 +2809,7 @@ fn check_carrier_format_at(cache: &Path, commit: &str, location: &str) -> Result
         )
     {
         bail!(Unsupported(format!(
-            "branch of {} holds format 4 storage; this git-remote-e2ee reads format {}",
+            "branch of {} holds format 4 storage; this git-e2ee reads format {}",
             redact_carrier_address(location),
             crate::FORMAT_VERSION
         )))

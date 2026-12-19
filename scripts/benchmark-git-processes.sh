@@ -8,7 +8,7 @@ usage: benchmark-git-processes.sh SETUP_BIN_DIR MEASURE_BIN_DIR...
 Counts the git processes and wall time of the remote helper for a fetch
 (list + fetch) into a fresh clone and for a push of one ref, in a repository
 with BENCH_BRANCHES branches (default 50) and BENCH_TAGS annotated tags
-(default 1000). Each directory holds git-e2ee and git-remote-e2ee. The
+(default 1000). Each directory holds git-e2ee and git-remote-git-e2ee. The
 repository is built once with SETUP_BIN_DIR; each measured build then runs
 against its own copy of the storage, source repository, and client state.
 Processes are counted from GIT_TRACE "built-in" and "exec" lines, which
@@ -25,7 +25,7 @@ shift
 branches=${BENCH_BRANCHES:-50}
 tags=${BENCH_TAGS:-1000}
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/git-remote-e2ee-processes.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/git-e2ee-processes.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 export XDG_STATE_HOME="$work/xdg-state" XDG_CONFIG_HOME="$work/xdg-config"
 export GIT_CONFIG_NOSYSTEM=1 HOME="$work/home"
@@ -38,7 +38,7 @@ git config --global maintenance.auto false
 
 PATH="$setup_bin:$PATH" git-e2ee keygen --output "$work/key.json" >/dev/null
 mkdir "$work/storage"
-(cd "$work" && PATH="$setup_bin:$PATH" git-e2ee init "e2ee::dir:$work/storage" \
+(cd "$work" && PATH="$setup_bin:$PATH" git-e2ee init "git-e2ee::dir:$work/storage" \
   --key "$work/key.json" >/dev/null)
 
 git init -q "$work/source"
@@ -60,7 +60,7 @@ EOF
 )"
   done
 } | git -C "$work/source" update-ref --stdin
-git -C "$work/source" remote add origin "e2ee::dir:$work/storage"
+git -C "$work/source" remote add origin "git-e2ee::dir:$work/storage"
 git -C "$work/source" config remote.origin.e2ee-key "$work/key.json"
 setup_started=$(date +%s)
 PATH="$setup_bin:$PATH" git -C "$work/source" push -q origin --all
@@ -92,9 +92,9 @@ for bin in "$@"; do
   cp -R "$XDG_STATE_HOME" "$run/xdg-state"
   (
     export XDG_STATE_HOME="$run/xdg-state"
-    git -C "$run/source" remote set-url origin "e2ee::dir:$run/storage"
+    git -C "$run/source" remote set-url origin "git-e2ee::dir:$run/storage"
     git init -q "$run/clone"
-    git -C "$run/clone" remote add origin "e2ee::dir:$run/storage"
+    git -C "$run/clone" remote add origin "git-e2ee::dir:$run/storage"
     git -C "$run/clone" config remote.origin.e2ee-key "$work/key.json"
     measure fetch git -C "$run/clone" fetch -q origin
     measure push-one git -C "$run/source" push -q origin main

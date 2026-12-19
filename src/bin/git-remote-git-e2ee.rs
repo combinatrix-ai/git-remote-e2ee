@@ -2,16 +2,16 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use git_remote_e2ee::continuity::default_state_dir;
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::error::PublicationUnknown;
-use git_remote_e2ee::git::ensure_sha1_inner_repository;
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{
+use git_e2ee::continuity::default_state_dir;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::error::PublicationUnknown;
+use git_e2ee::git::ensure_sha1_inner_repository;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::repository::{
     EncryptedRepository, PushMode, PushRejection, ReadOnlyDevice, RefChange, RefOutcome, RefPush,
 };
-use git_remote_e2ee::storage::{CasConflict, FilesystemStorage, GitStorage, Storage};
-use git_remote_e2ee::url::{
+use git_e2ee::storage::{CasConflict, FilesystemStorage, GitStorage, Storage};
+use git_e2ee::url::{
     StorageUrl, is_control_or_invisible, redact_carrier_address, safe_diagnostic,
     safe_diagnostic_with_args,
 };
@@ -39,8 +39,11 @@ fn run() -> Result<()> {
     let key = KeyFile::read(&key_path)?;
     let storage = StorageUrl::parse(&url)?;
     if matches!(&storage, StorageUrl::TrustedLocalGit(_)) {
-        let passed = format!("e2ee::{}", url.strip_prefix("e2ee::").unwrap_or(&url));
-        let chosen = if remote_name.starts_with("e2ee::trusted-local:") {
+        let passed = format!(
+            "git-e2ee::{}",
+            url.strip_prefix("git-e2ee::").unwrap_or(&url)
+        );
+        let chosen = if remote_name.starts_with("git-e2ee::trusted-local:") {
             remote_name.clone()
         } else {
             configured_local_value(&local, &format!("remote.{remote_name}.url"))?
@@ -175,7 +178,7 @@ struct PushBatchOptions {
     force_with_lease: bool,
 }
 
-fn process_push_batch<S: git_remote_e2ee::storage::Storage>(
+fn process_push_batch<S: git_e2ee::storage::Storage>(
     repository: &EncryptedRepository<S>,
     local_repository: &GitRepository,
     remote_name: &str,
@@ -368,7 +371,10 @@ fn persist_absolute_url(
     let Some(configured) = configured_local_value(local, &key)? else {
         return Ok(());
     };
-    let as_given = format!("e2ee::{}", url.strip_prefix("e2ee::").unwrap_or(url));
+    let as_given = format!(
+        "git-e2ee::{}",
+        url.strip_prefix("git-e2ee::").unwrap_or(url)
+    );
     if configured != as_given || configured == absolute {
         return Ok(());
     }
@@ -431,7 +437,7 @@ mod tests {
     #[test]
     fn direct_scp_remote_name_is_redacted_in_push_status() {
         let mut output = Vec::new();
-        let remote = "e2ee::alice@host:private-token/repo.git";
+        let remote = "git-e2ee::alice@host:private-token/repo.git";
         report_push_error(
             &mut output,
             remote,

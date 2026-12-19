@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
+use git_e2ee::crypto::{KeyFile, PublicDevice};
 
 fn run_cli(state_home: &Path, args: &[String]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
@@ -20,7 +20,7 @@ fn path_arg(path: &Path) -> String {
 }
 
 fn dir_url(storage: &Path) -> String {
-    format!("e2ee::dir:{}", storage.display())
+    format!("git-e2ee::dir:{}", storage.display())
 }
 
 fn add_device_args(
@@ -196,7 +196,7 @@ fn init_accepts_relative_storage_and_key_paths() {
     let initialized = Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
         .current_dir(temporary.path())
         .env("XDG_STATE_HOME", temporary.path().join("state"))
-        .args(["init", "e2ee::dir:storage", "--key", "owner.key.json"])
+        .args(["init", "git-e2ee::dir:storage", "--key", "owner.key.json"])
         .output()
         .unwrap();
     assert!(

@@ -10,10 +10,10 @@ The project builds two binaries:
 
 - `git-e2ee`: key generation, repository setup, device management, and
   diagnostics
-- `git-remote-e2ee`: the remote helper Git runs automatically for `e2ee::` URLs
+- `git-remote-git-e2ee`: the remote helper Git runs automatically for `git-e2ee::` URLs
 
 ```console
-cargo install --locked --git https://github.com/combinatrix-ai/git-remote-e2ee
+cargo install --locked git-e2ee
 git-e2ee --help
 ```
 
@@ -27,15 +27,34 @@ Other architectures use the backend selected for their target.
 From a checkout, use `cargo install --locked --path .` instead. Both binaries must be on
 `PATH` for Git to find the helper.
 
+## Upgrading to 0.3.0
+
+The new Git transport is `git-e2ee::`. Only `git-remote-git-e2ee` is shipped.
+For a **v9** remote, keep the same storage address, branch suffix, key and
+checkout. Replace only the leading `e2ee::` in each configured remote URL.
+For example, for a single origin without a separate push URL:
+
+```console
+git remote set-url origin git-e2ee::https://github.com/you/notes-encrypted.git
+git e2ee verify origin
+git ls-remote origin
+```
+
+Update scripts and other checkouts too. Keep the old binaries in a separate
+directory until verification succeeds. Never delete a continuity record to
+bypass a format error. Legacy local floors and checkout progress below
+format 3 are rejected. For **v8**, keep the old binaries and follow
+[Moving from v8 to v9](#moving-from-v8-to-v9) before switching.
+
 ## Storage URLs
 
-An `e2ee::` URL is followed by the storage address:
+A `git-e2ee::` URL is followed by the storage address:
 
 | URL | Storage |
 |---|---|
-| `e2ee::https://host/you/repo.git`, `e2ee::git@host:you/repo.git`, `e2ee::ssh://…` | A network Git repository used as carrier. |
-| `e2ee::trusted-local:/absolute/carrier.git` | A local Git carrier whose receive hooks you trust to run as your user. |
-| `e2ee::dir:/srv/encrypted/example` | A directory (filesystem backend). |
+| `git-e2ee::https://host/you/repo.git`, `git-e2ee::git@host:you/repo.git`, `git-e2ee::ssh://…` | A network Git repository used as carrier. |
+| `git-e2ee::trusted-local:/absolute/carrier.git` | A local Git carrier whose receive hooks you trust to run as your user. |
+| `git-e2ee::dir:/srv/encrypted/example` | A directory (filesystem backend). |
 
 Git carrier transport refuses Git's `ext::` command transport, including when
 Git configuration would otherwise allow it. Direct `name::address` remote
@@ -47,7 +66,7 @@ the explicit `trusted-local:` form with an absolute path. Use `dir:` for
 local storage that another user can modify.
 Git can rewrite a remote URL before starting this helper; a rewrite to a plain
 Git URL bypasses encryption. Treat your local Git configuration as trusted and
-do not set URL rewrites or push URLs for `e2ee::` remotes.
+do not set URL rewrites or push URLs for `git-e2ee::` remotes.
 
 ## Keys
 
@@ -92,9 +111,9 @@ rejected without migration.
 ## Git host as storage (carrier-Git backend)
 
 Any ordinary Git repository can carry the ciphertext: GitHub, GitLab, or a bare
-repository. `git-remote-e2ee` stores everything on one branch, `main` by
+repository. `git-e2ee` stores everything on one branch, `main` by
 default. Append `#<branch>` to the URL to use another branch, for example
-`e2ee::https://git.example/user/notes.git#vault`. Initialization refuses a
+`git-e2ee::https://git.example/user/notes.git#vault`. Initialization refuses a
 branch that already exists, such as the `main` a hosting provider creates
 with an initial README; use an empty repository or pick another branch. Other
 branches of the repository are never touched.
@@ -121,7 +140,7 @@ The carrier holds only this outer structure:
 ```text
 refs/heads/main
 ├── README.md        plaintext notice: encrypted repository, do not edit
-├── FORMAT           "git-remote-e2ee storage 8"
+├── FORMAT           "git-remote-e2ee storage 9"
 ├── .gitattributes   "* -delta"
 ├── HEAD
 ├── packs/aa/<opaque-id>/00000000
@@ -154,7 +173,7 @@ and metadata only: no keys, plaintext, or decrypted data.
 A local or mounted directory can hold the encrypted repository:
 
 ```console
-git-e2ee init e2ee::dir:/srv/encrypted/example
+git-e2ee init git-e2ee::dir:/srv/encrypted/example
 git push -u origin main
 ```
 
@@ -168,7 +187,7 @@ Supply the key path once:
 
 ```console
 git -c e2ee.key=/safe/place/notes.key.json clone \
-  'e2ee::https://git.example/user/encrypted-carrier.git'
+  'git-e2ee::https://git.example/user/encrypted-carrier.git'
 ```
 
 The helper saves the path as `remote.origin.e2ee-key` in the new clone. Later
@@ -211,7 +230,7 @@ name such as `origin`, and the URL and key come from that remote's
 configuration. Anywhere, it can be a storage URL with `--key`:
 
 ```console
-git-e2ee device-list e2ee::https://git.example/user/encrypted-carrier.git \
+git-e2ee device-list git-e2ee::https://git.example/user/encrypted-carrier.git \
   --key /safe/place/notes.key.json
 ```
 

@@ -1,12 +1,12 @@
 [package]
-name = "git-remote-e2ee"
-version = "0.2.0"
+name = "git-e2ee"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "End-to-end encrypted Git remote helper for untrusted storage"
-repository = "https://github.com/combinatrix-ai/git-remote-e2ee"
-homepage = "https://github.com/combinatrix-ai/git-remote-e2ee"
-documentation = "https://docs.rs/git-remote-e2ee"
+repository = "https://github.com/combinatrix-ai/git-e2ee"
+homepage = "https://github.com/combinatrix-ai/git-e2ee"
+documentation = "https://docs.rs/git-e2ee"
 readme = "README.md"
 autobins = false
 
@@ -15,8 +15,8 @@ name = "git-e2ee"
 path = "src/main.rs"
 
 [[bin]]
-name = "git-remote-e2ee"
-path = "src/bin/git-remote-e2ee.rs"
+name = "git-remote-git-e2ee"
+path = "src/bin/git-remote-git-e2ee.rs"
 
 [dependencies]
 anyhow = "1.0"

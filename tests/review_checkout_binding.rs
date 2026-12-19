@@ -7,12 +7,10 @@ use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{
-    EncryptedRepository, PushMode, RecoveryClass, RefChange, RefPush,
-};
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, ObjectKind, ObjectStage, Storage};
+use git_e2ee::crypto::{KeyFile, PublicDevice};
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::repository::{EncryptedRepository, PushMode, RecoveryClass, RefChange, RefPush};
+use git_e2ee::storage::{FilesystemStorage, GitStorage, ObjectKind, ObjectStage, Storage};
 use support::PushRef;
 
 fn git_output(repo: &Path, args: &[&str]) -> Output {
@@ -663,11 +661,11 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
         .add_device(
             PublicDevice::read(&existing_public_path).unwrap(),
             "existing",
-            git_remote_e2ee::policy::DeviceRoles::reader(),
+            git_e2ee::policy::DeviceRoles::reader(),
         )
         .unwrap();
 
-    let url = format!("e2ee::trusted-local:{}", storage.display());
+    let url = format!("git-e2ee::trusted-local:{}", storage.display());
     git(&checkout, &["remote", "add", "origin", &url]);
     git(
         &checkout,
@@ -772,7 +770,7 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
         &state_home,
         &[
             "init",
-            &format!("e2ee::dir:{}", other_storage.display()),
+            &format!("git-e2ee::dir:{}", other_storage.display()),
             "--key",
             key_path.to_str().unwrap(),
             "--name",
@@ -823,7 +821,7 @@ fn named_remote_with_explicit_key_binds_checkout_without_remote_key_config() {
             "remote",
             "add",
             "origin",
-            &format!("e2ee::dir:{}", storage.display()),
+            &format!("git-e2ee::dir:{}", storage.display()),
         ],
     );
     let verify = git_e2ee(
@@ -961,7 +959,7 @@ fn published_operations_succeed_when_progress_write_fails() {
                     &checkout,
                     added.public_device().unwrap(),
                     "reader",
-                    git_remote_e2ee::policy::DeviceRoles::reader(),
+                    git_e2ee::policy::DeviceRoles::reader(),
                 )
                 .map(|(manifest_id, _)| manifest_id)
         } else {

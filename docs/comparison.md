@@ -8,11 +8,11 @@ There are two kinds of encrypted-Git tools. **File-level tools**, represented
 here by [`git-crypt`](https://github.com/AGWA/git-crypt), encrypt the contents
 of selected files inside an otherwise normal repository. **Encrypted remotes**,
 [`git-remote-gcrypt`](https://github.com/spwhitton/git-remote-gcrypt) and
-`git-remote-e2ee`, encrypt the whole repository, history included.
+`git-e2ee`, encrypt the whole repository, history included.
 
 ## What the storage host can learn
 
-| | Private repo | `git-crypt` | `git-remote-gcrypt` | `git-remote-e2ee` |
+| | Private repo | `git-crypt` | `git-remote-gcrypt` | `git-e2ee` |
 |---|:---:|:---:|:---:|:---:|
 | Contents of files you chose to protect | visible | hidden | hidden | hidden |
 | Contents of all other files | visible | visible | hidden | hidden |
@@ -25,7 +25,7 @@ of selected files inside an otherwise normal repository. **Encrypted remotes**,
 
 ## What each tool can do
 
-| | `git-crypt` | `git-remote-gcrypt` | `git-remote-e2ee` |
+| | `git-crypt` | `git-remote-gcrypt` | `git-e2ee` |
 |---|:---:|:---:|:---:|
 | Normal `clone`, `pull`, and `push` | ○ | ○ | ○ |
 | GitHub or GitLab as storage | ○ | ○ | ○ |
@@ -71,7 +71,7 @@ of selected files inside an otherwise normal repository. **Encrypted remotes**,
    holding. git-crypt uses one symmetric repository key for the life of the
    repository: GPG mode wraps that same key to each user's GPG key, and
    without GPG everyone shares the same exported key file. gcrypt and
-   git-remote-e2ee encrypt each push under fresh keys delivered to each
+   git-e2ee encrypt each push under fresh keys delivered to each
    recipient's own key.
 10. git-crypt's README states that it does not support revoking access.
 11. A participant can be dropped from `gcrypt.participants`, but gcrypt does

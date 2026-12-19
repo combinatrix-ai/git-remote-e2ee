@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{EncryptedRepository, RecoveryClass, RefChange};
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::repository::{EncryptedRepository, RecoveryClass, RefChange};
+use git_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 use support::PushRef;
 
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
@@ -71,7 +71,7 @@ fn recover_directory(
     key: KeyFile,
     state_dir: &Path,
     checkout: &Path,
-) -> git_remote_e2ee::repository::RecoveryReport {
+) -> git_e2ee::repository::RecoveryReport {
     EncryptedRepository::new(FilesystemStorage::new(storage), key, state_dir)
         .recover(&GitRepository::open(checkout).unwrap())
         .unwrap()
@@ -82,7 +82,7 @@ fn recover_carrier(
     key: KeyFile,
     state_dir: &Path,
     checkout: &Path,
-) -> git_remote_e2ee::repository::RecoveryReport {
+) -> git_e2ee::repository::RecoveryReport {
     EncryptedRepository::new(
         GitStorage::open_trusted_local(carrier.to_str().unwrap()).unwrap(),
         key,
@@ -159,10 +159,7 @@ fn recover_distinguishes_unsupported_storage_from_unavailable() {
 
     fs::write(
         storage.join("FORMAT"),
-        format!(
-            "git-remote-e2ee storage {}\n",
-            git_remote_e2ee::FORMAT_VERSION
-        ),
+        format!("git-remote-e2ee storage {}\n", git_e2ee::FORMAT_VERSION),
     )
     .unwrap();
     fs::remove_file(
@@ -245,10 +242,7 @@ fn recover_distinguishes_unsupported_storage_from_unavailable() {
 
     fs::write(
         editor.join("FORMAT"),
-        format!(
-            "git-remote-e2ee storage {}\n",
-            git_remote_e2ee::FORMAT_VERSION
-        ),
+        format!("git-remote-e2ee storage {}\n", git_e2ee::FORMAT_VERSION),
     )
     .unwrap();
     fs::remove_dir_all(
@@ -582,7 +576,7 @@ fn valid_recover_reports_health_without_refusal() {
         )
         .args([
             "recover",
-            &format!("e2ee::dir:{}", storage.display()),
+            &format!("git-e2ee::dir:{}", storage.display()),
             "--key",
             key_path.to_str().unwrap(),
         ])

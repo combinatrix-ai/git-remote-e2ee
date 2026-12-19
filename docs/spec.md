@@ -204,7 +204,7 @@ that creates the genesis `HEAD`. Every operation that reads storage state
 checks `FORMAT` first: no `HEAD` and no `FORMAT` means uninitialized; a
 `HEAD` without `FORMAT`, or any other `FORMAT` content, fails with
 `storage at <location> uses format <found or "5 or earlier">; this
-git-remote-e2ee reads format 9`. `FORMAT` is unauthenticated and only selects
+git-e2ee reads format 9`. `FORMAT` is unauthenticated and only selects
 that message; authenticity comes from the signed manifests.
 
 On a Git carrier, `HEAD` and `FORMAT` MUST each be regular files with tree mode

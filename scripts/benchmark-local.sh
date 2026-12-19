@@ -37,7 +37,7 @@ if (( available_kib < required_kib )); then
 fi
 
 work_parent=${TMPDIR:-/tmp}
-work=$(mktemp -d "$work_parent/git-remote-e2ee-bench.XXXXXX")
+work=$(mktemp -d "$work_parent/git-e2ee-bench.XXXXXX")
 export XDG_STATE_HOME="$work/xdg-state" XDG_CONFIG_HOME="$work/xdg-config"
 cleanup() {
   if [[ ${BENCH_KEEP_WORK:-0} == 1 ]]; then
@@ -45,7 +45,7 @@ cleanup() {
     return
   fi
   case "$work" in
-    "$work_parent"/git-remote-e2ee-bench.*) rm -rf -- "$work" ;;
+    "$work_parent"/git-e2ee-bench.*) rm -rf -- "$work" ;;
     *) echo "refusing to remove unexpected benchmark path: $work" >&2 ;;
   esac
 }
@@ -55,7 +55,7 @@ if [[ ${BENCH_SKIP_BUILD:-0} != 1 ]]; then
   cargo build --release --bins --manifest-path "$project_root/Cargo.toml"
 fi
 git_e2ee="$project_root/target/release/git-e2ee"
-[[ -x "$git_e2ee" && -x "$project_root/target/release/git-remote-e2ee" ]] || {
+[[ -x "$git_e2ee" && -x "$project_root/target/release/git-remote-git-e2ee" ]] || {
   echo "release binaries not found under $project_root/target/release" >&2
   exit 1
 }
@@ -134,8 +134,8 @@ git -C "$work/source" remote remove origin
 
 mkdir -p "$work/storage"
 "$git_e2ee" keygen --output "$work/repository.key.json" >/dev/null
-(cd "$work" && "$git_e2ee" init "e2ee::dir:$work/storage" --key "$work/repository.key.json" >/dev/null)
-git -C "$work/source" remote add private "e2ee::dir:$work/storage"
+(cd "$work" && "$git_e2ee" init "git-e2ee::dir:$work/storage" --key "$work/repository.key.json" >/dev/null)
+git -C "$work/source" remote add private "git-e2ee::dir:$work/storage"
 git -C "$work/source" config remote.private.e2ee-key "$work/repository.key.json"
 
 run_phase initial_push git -C "$work/source" push --quiet private "$source_ref:$source_ref"
@@ -145,22 +145,22 @@ pack_logical_after_initial=$(tree_logical_bytes "$work/storage/packs")
 initial_pack_files=$(find "$work/storage/packs" -type f | wc -l | tr -d ' ')
 
 git init -q "$work/destination"
-git -C "$work/destination" remote add benchmark "e2ee::dir:$work/storage"
+git -C "$work/destination" remote add benchmark "git-e2ee::dir:$work/storage"
 git -C "$work/destination" config remote.benchmark.e2ee-key "$work/repository.key.json"
 run_phase fresh_fetch git -C "$work/destination" fetch --quiet benchmark
 run_phase verify "$git_e2ee" verify \
-  "e2ee::dir:$work/storage" --key "$work/repository.key.json"
+  "git-e2ee::dir:$work/storage" --key "$work/repository.key.json"
 
 old_head=$(git -C "$work/source" rev-parse "$source_ref")
 tree=$(git -C "$work/source" rev-parse "$old_head^{tree}")
-marker_blob=$(printf 'git-remote-e2ee benchmark marker\n' | \
+marker_blob=$(printf 'git-e2ee benchmark marker\n' | \
   git -C "$work/source" hash-object -w --stdin)
 benchmark_index="$work/benchmark.index"
 GIT_INDEX_FILE="$benchmark_index" git -C "$work/source" read-tree "$tree"
 GIT_INDEX_FILE="$benchmark_index" git -C "$work/source" update-index \
-  --add --cacheinfo "100644,$marker_blob,git-remote-e2ee-benchmark-marker.txt"
+  --add --cacheinfo "100644,$marker_blob,git-e2ee-benchmark-marker.txt"
 tree=$(GIT_INDEX_FILE="$benchmark_index" git -C "$work/source" write-tree)
-new_head=$(printf 'git-remote-e2ee benchmark increment\n' | \
+new_head=$(printf 'git-e2ee benchmark increment\n' | \
   git -C "$work/source" -c user.name=Benchmark -c user.email=benchmark@example.invalid \
     commit-tree "$tree" -p "$old_head")
 git -C "$work/source" update-ref "$source_ref" "$new_head" "$old_head"

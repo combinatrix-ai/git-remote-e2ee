@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
+use git_e2ee::crypto::KeyFile;
 
 struct Sandbox {
     root: tempfile::TempDir,
@@ -31,7 +31,7 @@ impl Sandbox {
     }
 
     fn command(&self, program: &str, workdir: &Path) -> Command {
-        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
+        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
         let mut paths = vec![helper.parent().unwrap().to_path_buf()];
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         let mut command = Command::new(program);
@@ -85,7 +85,7 @@ impl Sandbox {
     fn repository_with_invalid_storage_head(&self) -> (PathBuf, PathBuf) {
         let repo = self.repository("notes");
         let storage = self.path().join("storage");
-        let url = format!("e2ee::dir:{}", storage.display());
+        let url = format!("git-e2ee::dir:{}", storage.display());
         success(&self.e2ee(&repo, &["init", &url]).output().unwrap());
         self.git(&repo, &["push", "-q", "origin", "main"]);
         fs::write(storage.join("HEAD"), "not a manifest id\n").unwrap();
@@ -127,7 +127,7 @@ fn helper_ref_listing_rejects_effective_promisor_configuration() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repository("notes");
     let storage = sandbox.path().join("storage");
-    let url = format!("e2ee::dir:{}", storage.display());
+    let url = format!("git-e2ee::dir:{}", storage.display());
     success(&sandbox.e2ee(&repo, &["init", &url]).output().unwrap());
     sandbox.git(&repo, &["push", "-q", "origin", "main"]);
     assert!(
@@ -231,7 +231,7 @@ fn recover_ignores_an_inherited_git_dir() {
     let bystander_git = bystander.join(".git");
     let before = object_files(&bystander_git);
 
-    let url = format!("e2ee::dir:{}", storage.display());
+    let url = format!("git-e2ee::dir:{}", storage.display());
     let key = sandbox.only_key();
     let report = success(
         &sandbox
@@ -318,7 +318,7 @@ fn carrier_publication_ignores_user_hooks_and_signing() {
     )
     .unwrap();
 
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     success(&sandbox.e2ee(&repo, &["init", &url]).output().unwrap());
     sandbox.git(&repo, &["push", "-q", "--no-verify", "origin", "main"]);
 
@@ -331,7 +331,7 @@ fn carrier_publication_ignores_user_hooks_and_signing() {
     );
     assert_eq!(
         author,
-        "git-remote-e2ee <git-remote-e2ee@invalid> git-remote-e2ee <git-remote-e2ee@invalid>"
+        "git-e2ee <git-e2ee@invalid> git-e2ee <git-e2ee@invalid>"
     );
     let signature = sandbox.git(&carrier, &["cat-file", "commit", &tip]);
     assert!(!signature.contains("gpgsig"), "{signature}");
@@ -346,7 +346,7 @@ fn carrier_publication_ignores_indexed_clean_filters() {
     let repo = sandbox.repository("notes");
     let carrier = sandbox.path().join("carrier.git");
     sandbox.git(sandbox.path(), &["init", "-q", "--bare", "carrier.git"]);
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     success(&sandbox.e2ee(&repo, &["init", &url]).output().unwrap());
 
     let attacker = sandbox.path().join("carrier-edit");
@@ -400,7 +400,7 @@ fn an_unreachable_carrier_does_not_trigger_a_cache_check() {
     let sandbox = Sandbox::new();
     let carrier = sandbox.path().join("carrier.git");
     sandbox.git(sandbox.path(), &["init", "-q", "--bare", "carrier.git"]);
-    let url = format!("e2ee::trusted-local:{}", carrier.display());
+    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
     success(
         &sandbox
             .e2ee(sandbox.path(), &["init", &url])
@@ -429,7 +429,7 @@ fn an_unreachable_carrier_does_not_trigger_a_cache_check() {
 fn carrier_url_credentials_are_hidden_in_cli_errors() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repository("notes");
-    let url = "e2ee::https://alice:secret@host/repo.git?access_token=token#bad branch";
+    let url = "git-e2ee::https://alice:secret@host/repo.git?access_token=token#bad branch";
     let output = sandbox.e2ee(&repo, &["init", url]).output().unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
@@ -456,7 +456,7 @@ fn storage_format_controls_are_escaped_in_cli_helper_and_recovery_output() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repository("notes");
     let storage = sandbox.path().join("storage");
-    let url = format!("e2ee::dir:{}", storage.display());
+    let url = format!("git-e2ee::dir:{}", storage.display());
     success(&sandbox.e2ee(&repo, &["init", &url]).output().unwrap());
     fs::write(
         storage.join("FORMAT"),
@@ -510,7 +510,7 @@ fn init_escapes_controls_in_a_directory_storage_path() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repository("notes");
     let storage = sandbox.path().join("store\u{1b}[31m");
-    let url = format!("e2ee::dir:{}", storage.display());
+    let url = format!("git-e2ee::dir:{}", storage.display());
     let output = sandbox.e2ee(&repo, &["init", &url]).output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -534,7 +534,10 @@ fn scp_carrier_failure_does_not_repeat_a_private_path_from_git() {
     assert!(String::from_utf8_lossy(&raw.stderr).contains("private-token"));
 
     let output = sandbox
-        .e2ee(&repo, &["init", "e2ee::alice@host:private-token/repo.git"])
+        .e2ee(
+            &repo,
+            &["init", "git-e2ee::alice@host:private-token/repo.git"],
+        )
         .env("GIT_SSH_COMMAND", ssh)
         .output()
         .unwrap();
@@ -553,7 +556,7 @@ fn carrier_transport_rejects_an_injected_local_rewrite_even_with_file_allowed() 
     sandbox.git(sandbox.path(), &["init", "-q", "--bare", "carrier.git"]);
     let key = sandbox.path().join("owner.key.json");
     let key_arg = key.to_string_lossy().into_owned();
-    let real_url = format!("e2ee::trusted-local:{}", carrier.display());
+    let real_url = format!("git-e2ee::trusted-local:{}", carrier.display());
     success(
         &sandbox
             .e2ee(sandbox.path(), &["init", &real_url, "--key", &key_arg])
@@ -570,7 +573,12 @@ fn carrier_transport_rejects_an_injected_local_rewrite_even_with_file_allowed() 
     let repo = sandbox.repository("notes");
     sandbox.git(
         &repo,
-        &["remote", "add", "private", "e2ee::example-carrier:notes"],
+        &[
+            "remote",
+            "add",
+            "private",
+            "git-e2ee::example-carrier:notes",
+        ],
     );
     sandbox.git(&repo, &["config", "remote.private.e2ee-key", &key_arg]);
     let rewrite = format!("url.{}.insteadOf=example-carrier:notes", carrier.display());
@@ -629,7 +637,7 @@ fn trusted_local_transport_cannot_be_redirected_to_another_hook_receiver() {
     .unwrap();
 
     let repo = sandbox.repository("notes");
-    let url = format!("e2ee::trusted-local:{}", trusted.display());
+    let url = format!("git-e2ee::trusted-local:{}", trusted.display());
     success(
         &sandbox
             .e2ee(&repo, &["init", &url])
@@ -642,7 +650,7 @@ fn trusted_local_transport_cannot_be_redirected_to_another_hook_receiver() {
     fs::write(
         sandbox.global_config(),
         format!(
-            "[url \"e2ee::trusted-local:{}\"]\n\tinsteadOf = e2ee::trusted-local:{}\n",
+            "[url \"git-e2ee::trusted-local:{}\"]\n\tinsteadOf = git-e2ee::trusted-local:{}\n",
             untrusted.display(),
             trusted.display()
         ),
@@ -650,7 +658,7 @@ fn trusted_local_transport_cannot_be_redirected_to_another_hook_receiver() {
     .unwrap();
     assert_eq!(
         sandbox.git(&repo, &["remote", "get-url", "origin"]),
-        format!("e2ee::trusted-local:{}", untrusted.display())
+        format!("git-e2ee::trusted-local:{}", untrusted.display())
     );
     let rewritten = sandbox
         .command("git", &repo)
@@ -729,7 +737,7 @@ fn carrier_transport_never_runs_ext_commands() {
     ] {
         let mut command = sandbox.e2ee(
             sandbox.path(),
-            &["verify", &format!("e2ee::{ext}"), "--key", &key_arg],
+            &["verify", &format!("git-e2ee::{ext}"), "--key", &key_arg],
         );
         command.env(variable, value);
         if variable == "GIT_CONFIG_COUNT" {
@@ -752,7 +760,7 @@ fn carrier_transport_never_runs_ext_commands() {
             sandbox.path(),
             &[
                 "verify",
-                "e2ee::foo://example.invalid/repo",
+                "git-e2ee::foo://example.invalid/repo",
                 "--key",
                 &key_arg,
             ],
@@ -776,7 +784,12 @@ fn carrier_transport_never_runs_ext_commands() {
     let refused = sandbox
         .e2ee(
             sandbox.path(),
-            &["verify", &format!("e2ee::{safe_url}"), "--key", &key_arg],
+            &[
+                "verify",
+                &format!("git-e2ee::{safe_url}"),
+                "--key",
+                &key_arg,
+            ],
         )
         .env("GIT_ALLOW_PROTOCOL", "ext:ssh")
         .env("GIT_SSH_COMMAND", "false")
@@ -788,7 +801,12 @@ fn carrier_transport_never_runs_ext_commands() {
     let refused = sandbox
         .e2ee(
             sandbox.path(),
-            &["verify", &format!("e2ee::{safe_url}"), "--key", &key_arg],
+            &[
+                "verify",
+                &format!("git-e2ee::{safe_url}"),
+                "--key",
+                &key_arg,
+            ],
         )
         .env_remove("GIT_ALLOW_PROTOCOL")
         .env("GIT_CONFIG_COUNT", "1")
@@ -812,7 +830,12 @@ fn carrier_transport_never_runs_ext_commands() {
     let refused = sandbox
         .e2ee(
             sandbox.path(),
-            &["verify", &format!("e2ee::{safe_url}"), "--key", &key_arg],
+            &[
+                "verify",
+                &format!("git-e2ee::{safe_url}"),
+                "--key",
+                &key_arg,
+            ],
         )
         .env("GIT_ALLOW_PROTOCOL", "ext:ssh")
         .env("GIT_SSH_COMMAND", &ssh)
@@ -830,7 +853,12 @@ fn carrier_transport_never_runs_ext_commands() {
     let refused = sandbox
         .e2ee(
             sandbox.path(),
-            &["verify", &format!("e2ee::{safe_url}"), "--key", &key_arg],
+            &[
+                "verify",
+                &format!("git-e2ee::{safe_url}"),
+                "--key",
+                &key_arg,
+            ],
         )
         .env_remove("GIT_ALLOW_PROTOCOL")
         .env("GIT_SSH_COMMAND", &ssh)

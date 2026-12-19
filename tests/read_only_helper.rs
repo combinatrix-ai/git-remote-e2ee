@@ -1,4 +1,4 @@
-use git_remote_e2ee::gitcmd::GitRepository;
+use git_e2ee::gitcmd::GitRepository;
 mod support;
 
 use std::env;
@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::{EncryptedRepository, RecoveryClass};
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, ObjectKind, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::policy::DeviceRoles;
+use git_e2ee::repository::{EncryptedRepository, RecoveryClass};
+use git_e2ee::storage::{FilesystemStorage, GitStorage, ObjectKind, Storage};
 
 static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -36,7 +36,7 @@ fn git(repo: &Path, args: &[&str], with_helper: bool) -> String {
 }
 
 fn add_helper_to_path(command: &mut Command) {
-    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
+    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
     let mut paths = vec![helper.parent().unwrap().to_path_buf()];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     command
@@ -224,7 +224,7 @@ fn exercise_read_only_helper<S: Storage>(
 fn read_only_devices_use_both_storage_backends_without_publishing() {
     let temporary = tempfile::tempdir().unwrap();
     let filesystem_remote = temporary.path().join("filesystem-remote");
-    let filesystem_url = format!("e2ee::dir:{}", filesystem_remote.display());
+    let filesystem_url = format!("git-e2ee::dir:{}", filesystem_remote.display());
     exercise_read_only_helper(
         temporary.path(),
         FilesystemStorage::new(&filesystem_remote),
@@ -246,7 +246,7 @@ fn read_only_devices_use_both_storage_backends_without_publishing() {
         .output()
         .unwrap();
     assert!(initialize_output.status.success());
-    let carrier_url = format!("e2ee::trusted-local:{}", carrier.display());
+    let carrier_url = format!("git-e2ee::trusted-local:{}", carrier.display());
     exercise_read_only_helper(
         &temporary.path().join("carrier-case"),
         GitStorage::open_trusted_local(carrier.to_str().unwrap()).unwrap(),
@@ -278,7 +278,7 @@ fn read_only_device_can_read_a_recovery_report() {
         .unwrap();
     let (floor_id, _) = owner_repository.current_manifest().unwrap();
     let invalid_bytes = b"malformed but content-addressed manifest";
-    let invalid_id = git_remote_e2ee::crypto::object_id(invalid_bytes);
+    let invalid_id = git_e2ee::crypto::object_id(invalid_bytes);
     storage
         .put_object_if_absent(ObjectKind::Manifest, &invalid_id, invalid_bytes)
         .unwrap();

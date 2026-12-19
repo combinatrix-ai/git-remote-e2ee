@@ -3,10 +3,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{EncryptedRepository, RefChange};
-use git_remote_e2ee::storage::GitStorage;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::repository::{EncryptedRepository, RefChange};
+use git_e2ee::storage::GitStorage;
 mod support;
 use support::PushRef;
 
