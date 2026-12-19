@@ -585,7 +585,7 @@ fn carrier_transport_rejects_an_injected_local_rewrite_even_with_file_allowed() 
     let hooks_path = format!("core.hooksPath={}", hooks.display());
     let attempted = sandbox
         .command("git", &repo)
-        .env("GIT_ALLOW_PROTOCOL", "e2ee:file:ssh")
+        .env("GIT_ALLOW_PROTOCOL", "git-e2ee:file:ssh")
         .args([
             "-c",
             &rewrite,
