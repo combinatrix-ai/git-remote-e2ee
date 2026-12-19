@@ -58,10 +58,10 @@ jobs:
       - id: provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: target/dist/*
+          subject-path: dist/*
       - run: cp "${{ steps.provenance.outputs.bundle-path }}" dist/provenance.sigstore.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
-          path: target/dist/*
+          path: dist/*
           if-no-files-found: error
