@@ -1,4 +1,4 @@
-//! `git-e2ee::` storage URLs. A URL names a Git carrier, written the way Git
+//! `e2ee::` storage URLs. A URL names a Git carrier, written the way Git
 //! itself would accept it and optionally followed by `#<branch>`, unless it
 //! starts with `dir:`, which names a directory backend.
 
@@ -18,16 +18,16 @@ impl StorageUrl {
     /// The exact URL stored in Git configuration and passed to Git.
     pub fn to_config_string(&self) -> String {
         match self {
-            Self::Directory(path) => format!("git-e2ee::dir:{}", path.display()),
-            Self::Git(remote) => format!("git-e2ee::{remote}"),
-            Self::TrustedLocalGit(remote) => format!("git-e2ee::trusted-local:{remote}"),
+            Self::Directory(path) => format!("e2ee::dir:{}", path.display()),
+            Self::Git(remote) => format!("e2ee::{remote}"),
+            Self::TrustedLocalGit(remote) => format!("e2ee::trusted-local:{remote}"),
         }
     }
 
     /// Relative local paths are resolved against the current directory, so
     /// the result can be stored in Git config and used from anywhere.
     pub fn parse(url: &str) -> Result<Self> {
-        let address = url.strip_prefix("git-e2ee::").unwrap_or(url);
+        let address = url.strip_prefix("e2ee::").unwrap_or(url);
         if let Some(path) = address.strip_prefix("dir:") {
             if path.is_empty() {
                 bail!("empty directory path in storage URL {url:?}")
@@ -50,7 +50,7 @@ impl StorageUrl {
         }
         if is_local_git_carrier(remote) {
             bail!(
-                "local Git carrier requires git-e2ee::trusted-local:/absolute/path; use git-e2ee::dir:/path for untrusted local storage"
+                "local Git carrier requires e2ee::trusted-local:/absolute/path; use e2ee::dir:/path for untrusted local storage"
             )
         }
         if !has_supported_git_scheme(remote) {
@@ -110,17 +110,17 @@ impl fmt::Display for StorageUrl {
         match self {
             Self::Directory(path) => write!(
                 formatter,
-                "git-e2ee::dir:{}",
+                "e2ee::dir:{}",
                 escape_terminal_controls(&path.display().to_string())
             ),
             Self::Git(remote) => write!(
                 formatter,
-                "git-e2ee::{}",
+                "e2ee::{}",
                 escape_terminal_controls(&redact_carrier_address(remote))
             ),
             Self::TrustedLocalGit(remote) => write!(
                 formatter,
-                "git-e2ee::trusted-local:{}",
+                "e2ee::trusted-local:{}",
                 escape_terminal_controls(remote)
             ),
         }
@@ -242,15 +242,15 @@ mod tests {
             "ssh://git@host/you/notes.git",
             "git@github.com:you/notes.git",
         ] {
-            let parsed = StorageUrl::parse(&format!("git-e2ee::{remote}")).unwrap();
+            let parsed = StorageUrl::parse(&format!("e2ee::{remote}")).unwrap();
             assert_eq!(parsed, StorageUrl::Git(remote.to_owned()));
-            assert_eq!(parsed.to_config_string(), format!("git-e2ee::{remote}"));
+            assert_eq!(parsed.to_config_string(), format!("e2ee::{remote}"));
             assert!(!parsed.to_string().contains('@'));
             assert!(!parsed.to_string().contains("notes.git"));
             assert_eq!(StorageUrl::parse(remote).unwrap(), parsed);
         }
         assert_eq!(
-            StorageUrl::parse("git-e2ee::dir:/srv/encrypted").unwrap(),
+            StorageUrl::parse("e2ee::dir:/srv/encrypted").unwrap(),
             StorageUrl::Directory("/srv/encrypted".into())
         );
     }
@@ -258,13 +258,13 @@ mod tests {
     #[test]
     fn carrier_branch_fragments_remain_in_config() {
         for url in [
-            "git-e2ee::https://host/x.git#vault",
-            "git-e2ee::git@github.com:you/notes.git#team/vault",
+            "e2ee::https://host/x.git#vault",
+            "e2ee::git@github.com:you/notes.git#team/vault",
         ] {
             let parsed = StorageUrl::parse(url).unwrap();
             assert_eq!(
                 parsed,
-                StorageUrl::Git(url.strip_prefix("git-e2ee::").unwrap().to_owned())
+                StorageUrl::Git(url.strip_prefix("e2ee::").unwrap().to_owned())
             );
             assert_eq!(parsed.to_config_string(), url);
             assert!(!parsed.to_string().contains("notes.git"));
@@ -275,7 +275,7 @@ mod tests {
     fn directory_paths_become_absolute_and_local_git_requires_opt_in() {
         let current = std::env::current_dir().unwrap();
         assert_eq!(
-            StorageUrl::parse("git-e2ee::dir:store").unwrap(),
+            StorageUrl::parse("e2ee::dir:store").unwrap(),
             StorageUrl::Directory(current.join("store"))
         );
         for local in [
@@ -287,11 +287,11 @@ mod tests {
             "./host:path",
             "foo/bar:baz",
         ] {
-            assert!(StorageUrl::parse(&format!("git-e2ee::{local}")).is_err());
+            assert!(StorageUrl::parse(&format!("e2ee::{local}")).is_err());
         }
-        assert!(StorageUrl::parse("git-e2ee::trusted-local:src").is_err());
+        assert!(StorageUrl::parse("e2ee::trusted-local:src").is_err());
         let trusted = format!(
-            "git-e2ee::trusted-local:{}#vault",
+            "e2ee::trusted-local:{}#vault",
             current.join("src").display()
         );
         assert_eq!(
@@ -303,9 +303,8 @@ mod tests {
 
     #[test]
     fn empty_addresses_are_rejected() {
-        assert!(StorageUrl::parse("git-e2ee::").is_err());
-        assert!(StorageUrl::parse("e2ee::https://host/repo.git").is_err());
-        assert!(StorageUrl::parse("git-e2ee::dir:").is_err());
+        assert!(StorageUrl::parse("e2ee::").is_err());
+        assert!(StorageUrl::parse("e2ee::dir:").is_err());
     }
 
     #[test]
@@ -316,17 +315,17 @@ mod tests {
             "https::host",
             "foo://host/repo.git",
         ] {
-            assert!(StorageUrl::parse(&format!("git-e2ee::{remote}")).is_err());
+            assert!(StorageUrl::parse(&format!("e2ee::{remote}")).is_err());
         }
-        assert!(StorageUrl::parse("git-e2ee::ssh://[::1]/repo.git").is_ok());
+        assert!(StorageUrl::parse("e2ee::ssh://[::1]/repo.git").is_ok());
     }
 
     #[test]
     fn carrier_url_diagnostics_hide_userinfo_and_query_but_keep_raw_config() {
-        let raw = "git-e2ee::https://alice:secret@host/repo.git?access_token=token#vault";
+        let raw = "e2ee::https://alice:secret@host/repo.git?access_token=token#vault";
         let parsed = StorageUrl::parse(raw).unwrap();
         assert_eq!(parsed.to_config_string(), raw);
-        assert_eq!(parsed.to_string(), "git-e2ee::https://host/[redacted]");
+        assert_eq!(parsed.to_string(), "e2ee::https://host/[redacted]");
         assert!(!format!("{parsed:?}").contains("secret"));
         assert!(!format!("{parsed:?}").contains("token"));
         assert_eq!(
@@ -339,8 +338,8 @@ mod tests {
             redact_diagnostic("https://alice:secret@host/repo.git?token='hidden'"),
             "https://host/[redacted]"
         );
-        let scp = StorageUrl::parse("git-e2ee::alice@host:private-token/repo.git").unwrap();
-        assert_eq!(scp.to_string(), "git-e2ee::host:[redacted]");
+        let scp = StorageUrl::parse("e2ee::alice@host:private-token/repo.git").unwrap();
+        assert_eq!(scp.to_string(), "e2ee::host:[redacted]");
         assert_eq!(
             safe_diagnostic_with_args(
                 "fatal: unable to access 'host:private-token'",
@@ -354,10 +353,7 @@ mod tests {
         );
         assert_eq!(safe_diagnostic("a\u{200b}b"), "a\\u{200b}b");
         let local = StorageUrl::Directory("/tmp/unsafe\u{1b}[31m".into());
-        assert_eq!(local.to_string(), "git-e2ee::dir:/tmp/unsafe\\u{1b}[31m");
-        assert_eq!(
-            local.to_config_string(),
-            "git-e2ee::dir:/tmp/unsafe\u{1b}[31m"
-        );
+        assert_eq!(local.to_string(), "e2ee::dir:/tmp/unsafe\\u{1b}[31m");
+        assert_eq!(local.to_config_string(), "e2ee::dir:/tmp/unsafe\u{1b}[31m");
     }
 }

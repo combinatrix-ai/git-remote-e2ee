@@ -78,7 +78,7 @@ fn non_owner_init_publishes_and_pins_nothing() {
         (
             "directory",
             format!(
-                "git-e2ee::dir:{}",
+                "e2ee::dir:{}",
                 temporary.path().join("directory-store").display()
             ),
             Some(temporary.path().join("directory-store")),
@@ -86,7 +86,7 @@ fn non_owner_init_publishes_and_pins_nothing() {
         (
             "carrier",
             format!(
-                "git-e2ee::trusted-local:{}",
+                "e2ee::trusted-local:{}",
                 temporary.path().join("carrier.git").display()
             ),
             None,

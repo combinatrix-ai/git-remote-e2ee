@@ -207,7 +207,7 @@ if [[ ${BENCH_SKIP_BUILD:-0} != 1 ]]; then
   cargo build --release --bins --manifest-path "$project_root/Cargo.toml"
 fi
 git_e2ee="$project_root/target/release/git-e2ee"
-[[ -x $git_e2ee && -x $project_root/target/release/git-remote-git-e2ee ]] || {
+[[ -x $git_e2ee && -x $project_root/target/release/git-remote-e2ee ]] || {
   echo "release helper binaries are missing under target/release" >&2
   exit 1
 }
@@ -480,13 +480,13 @@ run_round() {
   "$git_e2ee" keygen --output "$key_directory" >/dev/null 2>&1
   "$git_e2ee" keygen --output "$key_carrier" >/dev/null 2>&1
   gcrypt_url="gcrypt::file://$gcrypt_git#gcrypt-carrier"
-  e2ee_url="git-e2ee::trusted-local:$carrier_git"
+  e2ee_url="e2ee::trusted-local:$carrier_git"
 
   git -C "$source_work" remote add plain-local "file://$bare_local"
   git -C "$source_work" remote add gcrypt-directory "gcrypt::$gcrypt_dir"
   git -C "$source_work" remote add plain-git "file://$plain_git"
   git -C "$source_work" remote add gcrypt-git "$gcrypt_url"
-  git -C "$source_work" remote add e2ee-directory "git-e2ee::dir:$round_dir/e2ee-directory"
+  git -C "$source_work" remote add e2ee-directory "e2ee::dir:$round_dir/e2ee-directory"
   git -C "$source_work" remote add e2ee-carrier "$e2ee_url"
 
   for remote_name in gcrypt-directory gcrypt-git; do
@@ -496,7 +496,7 @@ run_round() {
   done
   git -C "$source_work" config remote.e2ee-directory.e2ee-key "$key_directory"
   git -C "$source_work" config remote.e2ee-carrier.e2ee-key "$key_carrier"
-  (cd "$round_dir" && "$git_e2ee" init "git-e2ee::dir:$round_dir/e2ee-directory" --key "$key_directory" >/dev/null)
+  (cd "$round_dir" && "$git_e2ee" init "e2ee::dir:$round_dir/e2ee-directory" --key "$key_directory" >/dev/null)
   (cd "$round_dir" && env "GIT_REMOTE_E2EE_CACHE_DIR=$cache_push" \
     "$git_e2ee" init "$e2ee_url" --key "$key_carrier" >/dev/null)
 

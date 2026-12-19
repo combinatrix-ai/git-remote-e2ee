@@ -21,7 +21,7 @@ impl Machine {
     }
 
     fn command(&self, program: &str, cwd: &Path, args: &[&str]) -> Output {
-        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
+        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
         let mut paths = vec![helper.parent().unwrap().to_path_buf()];
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         Command::new(program)
@@ -94,7 +94,7 @@ fn push_after_rollback_of_a_revocation_seen_only_by_device_revoke_is_rejected() 
         machine.git(&clone, &["config", "user.email", "t@example.invalid"]),
     );
     let owner_path = machine.path("owner.key.json");
-    let url = format!("git-e2ee::dir:{}", storage.display());
+    let url = format!("e2ee::dir:{}", storage.display());
     succeed(
         "git-e2ee init",
         machine.cli(

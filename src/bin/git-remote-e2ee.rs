@@ -39,11 +39,8 @@ fn run() -> Result<()> {
     let key = KeyFile::read(&key_path)?;
     let storage = StorageUrl::parse(&url)?;
     if matches!(&storage, StorageUrl::TrustedLocalGit(_)) {
-        let passed = format!(
-            "git-e2ee::{}",
-            url.strip_prefix("git-e2ee::").unwrap_or(&url)
-        );
-        let chosen = if remote_name.starts_with("git-e2ee::trusted-local:") {
+        let passed = format!("e2ee::{}", url.strip_prefix("e2ee::").unwrap_or(&url));
+        let chosen = if remote_name.starts_with("e2ee::trusted-local:") {
             remote_name.clone()
         } else {
             configured_local_value(&local, &format!("remote.{remote_name}.url"))?
@@ -371,10 +368,7 @@ fn persist_absolute_url(
     let Some(configured) = configured_local_value(local, &key)? else {
         return Ok(());
     };
-    let as_given = format!(
-        "git-e2ee::{}",
-        url.strip_prefix("git-e2ee::").unwrap_or(url)
-    );
+    let as_given = format!("e2ee::{}", url.strip_prefix("e2ee::").unwrap_or(url));
     if configured != as_given || configured == absolute {
         return Ok(());
     }
@@ -437,7 +431,7 @@ mod tests {
     #[test]
     fn direct_scp_remote_name_is_redacted_in_push_status() {
         let mut output = Vec::new();
-        let remote = "git-e2ee::alice@host:private-token/repo.git";
+        let remote = "e2ee::alice@host:private-token/repo.git";
         report_push_error(
             &mut output,
             remote,

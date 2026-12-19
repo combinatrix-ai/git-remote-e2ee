@@ -116,14 +116,14 @@ atomically moves one opaque `HEAD` pointer.
 
 [Download a release](https://github.com/combinatrix-ai/git-e2ee/releases/latest)
 or install from crates.io with Cargo. This installs both
-`git-e2ee`, the setup CLI, and `git-remote-git-e2ee`, the helper Git calls for
-`git-e2ee::` URLs. Both must be on `PATH`.
+`git-e2ee`, the setup CLI, and `git-remote-e2ee`, the helper Git calls for
+`e2ee::` URLs. Both must be on `PATH`.
 
 ```console
 cargo install --locked git-e2ee
 ```
 
-**Upgrading?** The URL prefix changed from `e2ee::` to `git-e2ee::`.
+**Upgrading?** The helper name and `e2ee::` URLs stay the same.
 See the [upgrade guide](docs/guide.md#upgrading-to-030) before switching.
 Storage v9 keeps its existing wire format.
 
@@ -132,7 +132,7 @@ project to it:
 
 ```console
 cd my-notes
-git-e2ee init https://github.com/you/notes-encrypted.git
+git e2ee init https://github.com/you/notes-encrypted.git
 git push -u origin main
 ```
 
@@ -143,7 +143,7 @@ else, pass the key once:
 
 ```console
 git -c e2ee.key="$HOME/.config/git-e2ee/keys/<repository-root>.json" clone \
-  'git-e2ee::https://github.com/you/notes-encrypted.git' my-notes
+  'e2ee::https://github.com/you/notes-encrypted.git' my-notes
 ```
 
 The key file stays on your machine; never commit it, and keep a backup
@@ -202,7 +202,7 @@ limits. [SECURITY.md](SECURITY.md) explains how to report an issue.
 ## FAQ
 
 **What does the GitHub repository look like?**
-One branch, `main` (or the one you name with `git-e2ee::<url>#<branch>`), holding
+One branch, `main` (or the one you name with `e2ee::<url>#<branch>`), holding
 a plaintext `README.md`, a `FORMAT` version marker, and ciphertext under
 `manifests/` and `packs/`. Other branches are left alone. Do not edit it by
 hand.

@@ -18,7 +18,7 @@ fn git_output(repo: &Path, args: &[&str], global_config: &Path, with_helper: boo
         .env("GIT_CONFIG_GLOBAL", global_config)
         .env("GIT_CONFIG_NOSYSTEM", "1");
     if with_helper {
-        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
+        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
         let mut paths = vec![helper.parent().unwrap().to_path_buf()];
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         command
@@ -62,7 +62,7 @@ fn configure_remote(repo: &Path, name: &str, url: &str, global_config: &Path) {
 }
 
 fn configure_e2ee_remote(repo: &Path, storage: &Path, key_path: &Path, global_config: &Path) {
-    let url = format!("git-e2ee::dir:{}", storage.display());
+    let url = format!("e2ee::dir:{}", storage.display());
     configure_remote(repo, "private", &url, global_config);
     git(
         repo,

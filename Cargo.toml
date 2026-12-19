@@ -15,8 +15,8 @@ name = "git-e2ee"
 path = "src/main.rs"
 
 [[bin]]
-name = "git-remote-git-e2ee"
-path = "src/bin/git-remote-git-e2ee.rs"
+name = "git-remote-e2ee"
+path = "src/bin/git-remote-e2ee.rs"
 
 [dependencies]
 anyhow = "1.0"

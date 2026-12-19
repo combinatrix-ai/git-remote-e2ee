@@ -10,7 +10,7 @@ use git_e2ee::repository::EncryptedRepository;
 use git_e2ee::storage::FilesystemStorage;
 
 fn add_helper_to_path(command: &mut Command) {
-    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
+    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
     let mut paths = vec![helper.parent().unwrap().to_path_buf()];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     command
@@ -73,7 +73,7 @@ fn setup_remote(root: &Path) -> (PathBuf, PathBuf, KeyFile) {
 }
 
 fn configure_remote(repo: &Path, name: &str, storage: &Path, key_path: &Path) {
-    let url = format!("git-e2ee::dir:{}", storage.display());
+    let url = format!("e2ee::dir:{}", storage.display());
     git(repo, &["remote", "add", name, &url], false);
     git(
         repo,
@@ -220,7 +220,7 @@ fn direct_url_fetch_leaves_git_config_unchanged() {
     let config_path = destination.join(".git/config");
     let before = fs::read(&config_path).unwrap();
     let key_setting = format!("e2ee.key={}", key_path.display());
-    let url = format!("git-e2ee::dir:{}", storage.display());
+    let url = format!("e2ee::dir:{}", storage.display());
     let fetched = git_output(&destination, &["-c", &key_setting, "fetch", &url], true);
     assert!(
         fetched.status.success(),
@@ -238,7 +238,7 @@ fn direct_url_fetch_leaves_git_config_unchanged() {
     assert!(git(&destination, &["remote"], false).is_empty());
 
     let secret = "dummy-e2ee-credential-7f1c";
-    let credential_url = format!("git-e2ee::https://user:{secret}@127.0.0.1:1/private/repo");
+    let credential_url = format!("e2ee::https://user:{secret}@127.0.0.1:1/private/repo");
     let failed_fetch = git_output(
         &destination,
         &["-c", &key_setting, "fetch", &credential_url],
@@ -272,7 +272,7 @@ fn named_clone_persists_only_its_own_key_path() {
 
     let destination = temporary.path().join("clone");
     let key_setting = format!("e2ee.key={}", key_path.display());
-    let relative_url = "git-e2ee::dir:storage";
+    let relative_url = "e2ee::dir:storage";
     let mut command = Command::new("git");
     command
         .current_dir(temporary.path())
@@ -297,7 +297,7 @@ fn named_clone_persists_only_its_own_key_path() {
 
     let config = fs::read_to_string(destination.join(".git/config")).unwrap();
     let absolute_storage = fs::canonicalize(temporary.path()).unwrap().join("storage");
-    let absolute_url = format!("git-e2ee::dir:{}", absolute_storage.display());
+    let absolute_url = format!("e2ee::dir:{}", absolute_storage.display());
     assert!(config.contains("[remote \"named\"]"), "{config}");
     assert!(
         config.contains(&format!("url = {absolute_url}")),

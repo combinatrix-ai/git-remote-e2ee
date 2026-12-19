@@ -59,7 +59,7 @@ fn init_sha256_repo(path: &Path) {
 }
 
 fn git_with_helper(repo: &Path, args: &[&str], state_home: &Path) -> Output {
-    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
+    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
     let mut paths = vec![helper.parent().unwrap().to_path_buf()];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     Command::new("git")
@@ -80,7 +80,7 @@ fn sha256_inner_repo_is_refused_before_publication() {
     let config_home = temporary.path().join("config");
     init_sha256_repo(&source);
 
-    let storage_url = format!("git-e2ee::dir:{}", storage_path.display());
+    let storage_url = format!("e2ee::dir:{}", storage_path.display());
     let initialized = Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
         .current_dir(&source)
         .env("HOME", temporary.path().join("home"))

@@ -44,7 +44,7 @@ impl From<DeviceRole> for DeviceRoles {
 
 /// Commands that act on existing storage take a TARGET: a Git remote name such
 /// as `origin`, whose URL and key come from Git config, or a storage URL such
-/// as `git-e2ee::https://host/you/repo.git` or `git-e2ee::dir:/srv/repo`.
+/// as `e2ee::https://host/you/repo.git` or `e2ee::dir:/srv/repo`.
 #[derive(Subcommand)]
 enum Command {
     /// Create a private device key
@@ -65,7 +65,7 @@ enum Command {
     },
     /// Initialize encrypted storage; inside a Git repository, also add it as a remote
     Init {
-        /// Storage URL, for example https://host/you/repo.git or git-e2ee::dir:/srv/repo
+        /// Storage URL, for example https://host/you/repo.git or e2ee::dir:/srv/repo
         url: String,
         /// Key to use; created there if missing. Defaults to a new key under
         /// $XDG_CONFIG_HOME/git-e2ee/keys/
@@ -156,26 +156,26 @@ impl Target {
         repository: Option<&GitRepository>,
     ) -> Result<Self> {
         let configured = match repository {
-            Some(repository) if !target.starts_with("git-e2ee::") => {
+            Some(repository) if !target.starts_with("e2ee::") => {
                 git_config(repository, &format!("remote.{target}.url"), false)?
             }
             _ => None,
         };
         let resolved_remote = configured.is_some();
         let (url, configured_key) = match (configured, repository) {
-            (Some(url), Some(repository)) if url.starts_with("git-e2ee::") => {
+            (Some(url), Some(repository)) if url.starts_with("e2ee::") => {
                 let key = git_config(repository, &format!("remote.{target}.e2ee-key"), true)?;
                 (url, key.map(PathBuf::from))
             }
             (Some(url), _) => bail!(
-                "Git remote {target} is not a git-e2ee:: remote ({})",
+                "Git remote {target} is not an e2ee:: remote ({})",
                 redact_carrier_address(&url)
             ),
-            (None, _) if target.starts_with("git-e2ee::") || target.contains(['/', ':']) => {
+            (None, _) if target.starts_with("e2ee::") || target.contains(['/', ':']) => {
                 (target.to_owned(), None)
             }
             (None, _) => bail!(
-                "no Git remote named {target}; give a storage URL such as git-e2ee::https://host/you/repo.git"
+                "no Git remote named {target}; give a storage URL such as e2ee::https://host/you/repo.git"
             ),
         };
         let key = key.or(configured_key).with_context(|| {
@@ -224,7 +224,7 @@ fn checkout_for_target<'a>(
         let Some(url) = git_config(local, &format!("remote.{remote_name}.url"), false)? else {
             continue;
         };
-        if !url.starts_with("git-e2ee::") {
+        if !url.starts_with("e2ee::") {
             continue;
         }
         let Some(key_path) = git_config(local, &format!("remote.{remote_name}.e2ee-key"), true)?
@@ -453,7 +453,7 @@ fn run() -> Result<()> {
             }
             let local = GitRepository::resolve(repo.as_deref())?
                 .context("bootstrap needs a Git repository; run it inside one or pass --repo")?;
-            let remote_name = if target.starts_with("git-e2ee::") || target.contains(['/', ':']) {
+            let remote_name = if target.starts_with("e2ee::") || target.contains(['/', ':']) {
                 name.as_str()
             } else {
                 target.as_str()
@@ -700,7 +700,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "git-e2ee",
             "recover",
-            "git-e2ee::dir:/tmp/storage",
+            "e2ee::dir:/tmp/storage",
             "--key",
             "/tmp/key.json",
         ])

@@ -2747,7 +2747,7 @@ fn init_with_relative_storage_creates_the_store_in_the_child_cwd() {
         &work,
         &[
             "init",
-            "git-e2ee::dir:relative-store",
+            "e2ee::dir:relative-store",
             "--key",
             key_path.to_str().unwrap(),
         ],
@@ -2770,7 +2770,7 @@ fn relative_dotdot_storage_follows_the_filesystem() {
         &nested,
         &[
             "init",
-            "git-e2ee::dir:../sibling-store",
+            "e2ee::dir:../sibling-store",
             "--key",
             key_path.to_str().unwrap(),
         ],
@@ -2791,7 +2791,7 @@ fn relative_dotdot_storage_follows_the_filesystem() {
             &work,
             &[
                 "init",
-                "git-e2ee::dir:link/../dotdot-store",
+                "e2ee::dir:link/../dotdot-store",
                 "--key",
                 key_path.to_str().unwrap(),
             ],

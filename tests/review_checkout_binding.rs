@@ -665,7 +665,7 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
         )
         .unwrap();
 
-    let url = format!("git-e2ee::trusted-local:{}", storage.display());
+    let url = format!("e2ee::trusted-local:{}", storage.display());
     git(&checkout, &["remote", "add", "origin", &url]);
     git(
         &checkout,
@@ -770,7 +770,7 @@ fn admin_cli_in_checkout_refuses_missing_floor() {
         &state_home,
         &[
             "init",
-            &format!("git-e2ee::dir:{}", other_storage.display()),
+            &format!("e2ee::dir:{}", other_storage.display()),
             "--key",
             key_path.to_str().unwrap(),
             "--name",
@@ -821,7 +821,7 @@ fn named_remote_with_explicit_key_binds_checkout_without_remote_key_config() {
             "remote",
             "add",
             "origin",
-            &format!("git-e2ee::dir:{}", storage.display()),
+            &format!("e2ee::dir:{}", storage.display()),
         ],
     );
     let verify = git_e2ee(

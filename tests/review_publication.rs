@@ -180,7 +180,7 @@ fn setup_push(root: &Path) -> PushSetup {
     );
     let genesis = repository.initialize("owner").unwrap();
 
-    let remote_url = format!("git-e2ee::trusted-local:{}", carrier.display());
+    let remote_url = format!("e2ee::trusted-local:{}", carrier.display());
     git(&source, &["remote", "add", "private", &remote_url]);
     git(
         &source,
@@ -217,7 +217,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 }
 
 fn push(setup: &PushSetup, disable_failpoint: bool) -> Output {
-    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
+    let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
     let mut paths = vec![helper.parent().unwrap().to_path_buf()];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     let mut command = Command::new("git");

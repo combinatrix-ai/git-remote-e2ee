@@ -413,7 +413,7 @@ Its contents are ciphertext. Do not edit, rename, or delete files here.
 
 To clone it, install git-e2ee and run:
 
-    git -c e2ee.key=<your device key> clone git-e2ee::<this repository's URL>
+    git -c e2ee.key=<your device key> clone e2ee::<this repository's URL>
 "
     )
 }
@@ -1234,7 +1234,7 @@ impl GitStorage {
             bail!("Git remote-helper syntax is not allowed for a carrier")
         } else if crate::url::is_local_git_carrier(remote) {
             bail!(
-                "local Git carrier requires git-e2ee::trusted-local:/absolute/path; use git-e2ee::dir:/path for untrusted local storage"
+                "local Git carrier requires e2ee::trusted-local:/absolute/path; use e2ee::dir:/path for untrusted local storage"
             )
         } else if !crate::url::has_supported_git_scheme(remote) {
             bail!("unsupported Git carrier URL scheme")

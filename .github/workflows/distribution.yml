@@ -27,7 +27,7 @@ jobs:
           cargo build --release --bins --locked
           mkdir -p target/dist
           archive="target/dist/git-e2ee-v$version-$platform.tar.gz"
-          tar -czf "$archive" LICENSE README.md -C target/release git-e2ee git-remote-git-e2ee
+          tar -czf "$archive" LICENSE README.md -C target/release git-e2ee git-remote-e2ee
           bash scripts/check-archive.sh "$archive" "$version"
           if [[ "$platform" == x86_64-unknown-linux-gnu ]]; then
             cargo package --locked

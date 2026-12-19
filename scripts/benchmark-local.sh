@@ -55,7 +55,7 @@ if [[ ${BENCH_SKIP_BUILD:-0} != 1 ]]; then
   cargo build --release --bins --manifest-path "$project_root/Cargo.toml"
 fi
 git_e2ee="$project_root/target/release/git-e2ee"
-[[ -x "$git_e2ee" && -x "$project_root/target/release/git-remote-git-e2ee" ]] || {
+[[ -x "$git_e2ee" && -x "$project_root/target/release/git-remote-e2ee" ]] || {
   echo "release binaries not found under $project_root/target/release" >&2
   exit 1
 }
@@ -134,8 +134,8 @@ git -C "$work/source" remote remove origin
 
 mkdir -p "$work/storage"
 "$git_e2ee" keygen --output "$work/repository.key.json" >/dev/null
-(cd "$work" && "$git_e2ee" init "git-e2ee::dir:$work/storage" --key "$work/repository.key.json" >/dev/null)
-git -C "$work/source" remote add private "git-e2ee::dir:$work/storage"
+(cd "$work" && "$git_e2ee" init "e2ee::dir:$work/storage" --key "$work/repository.key.json" >/dev/null)
+git -C "$work/source" remote add private "e2ee::dir:$work/storage"
 git -C "$work/source" config remote.private.e2ee-key "$work/repository.key.json"
 
 run_phase initial_push git -C "$work/source" push --quiet private "$source_ref:$source_ref"
@@ -145,11 +145,11 @@ pack_logical_after_initial=$(tree_logical_bytes "$work/storage/packs")
 initial_pack_files=$(find "$work/storage/packs" -type f | wc -l | tr -d ' ')
 
 git init -q "$work/destination"
-git -C "$work/destination" remote add benchmark "git-e2ee::dir:$work/storage"
+git -C "$work/destination" remote add benchmark "e2ee::dir:$work/storage"
 git -C "$work/destination" config remote.benchmark.e2ee-key "$work/repository.key.json"
 run_phase fresh_fetch git -C "$work/destination" fetch --quiet benchmark
 run_phase verify "$git_e2ee" verify \
-  "git-e2ee::dir:$work/storage" --key "$work/repository.key.json"
+  "e2ee::dir:$work/storage" --key "$work/repository.key.json"
 
 old_head=$(git -C "$work/source" rev-parse "$source_ref")
 tree=$(git -C "$work/source" rev-parse "$old_head^{tree}")

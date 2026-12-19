@@ -163,7 +163,7 @@ mod tests {
             manifest_id.clone(),
             RevocationRecoveryKind::PublicationUnknown,
             anyhow::anyhow!(
-                "failed for git-e2ee::https://alice:secret@host/team/repo.git using /private/tmp/device.key"
+                "failed for e2ee::https://alice:secret@host/team/repo.git using /private/tmp/device.key"
             ),
         );
         assert_eq!(

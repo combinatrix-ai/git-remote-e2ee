@@ -576,7 +576,7 @@ fn valid_recover_reports_health_without_refusal() {
         )
         .args([
             "recover",
-            &format!("git-e2ee::dir:{}", storage.display()),
+            &format!("e2ee::dir:{}", storage.display()),
             "--key",
             key_path.to_str().unwrap(),
         ])

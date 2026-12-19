@@ -174,7 +174,7 @@ Windows API references: [directory handles](https://learn.microsoft.com/en-us/wi
 
 The harness is the ignored library test
 `persist::tests::durability_power_cut_harness`. It is compiled only into the
-test binary (`cfg(test)`). `git-e2ee` and `git-remote-git-e2ee` do not contain the
+test binary (`cfg(test)`). `git-e2ee` and `git-remote-e2ee` do not contain the
 hook, do not read these variables, and do not wait.
 
 `cargo test` skips ignored tests. Do not treat a kill of this process as a

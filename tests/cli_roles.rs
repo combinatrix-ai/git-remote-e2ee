@@ -20,7 +20,7 @@ fn path_arg(path: &Path) -> String {
 }
 
 fn dir_url(storage: &Path) -> String {
-    format!("git-e2ee::dir:{}", storage.display())
+    format!("e2ee::dir:{}", storage.display())
 }
 
 fn add_device_args(
@@ -196,7 +196,7 @@ fn init_accepts_relative_storage_and_key_paths() {
     let initialized = Command::new(env!("CARGO_BIN_EXE_git-e2ee"))
         .current_dir(temporary.path())
         .env("XDG_STATE_HOME", temporary.path().join("state"))
-        .args(["init", "git-e2ee::dir:storage", "--key", "owner.key.json"])
+        .args(["init", "e2ee::dir:storage", "--key", "owner.key.json"])
         .output()
         .unwrap();
     assert!(

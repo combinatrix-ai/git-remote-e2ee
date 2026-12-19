@@ -19,7 +19,7 @@ impl Sandbox {
     }
 
     fn command(&self, program: &str, workdir: &Path) -> Command {
-        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-git-e2ee"));
+        let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));
         let mut paths = vec![helper.parent().unwrap().to_path_buf()];
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         let mut command = Command::new(program);
@@ -85,14 +85,14 @@ fn init_inside_a_repository_creates_a_key_and_adds_origin() {
     let repo = sandbox.repository("notes");
     let storage = sandbox.path().join("storage");
 
-    let output = success(&sandbox.e2ee(&repo, &["init", "git-e2ee::dir:../storage"]));
+    let output = success(&sandbox.e2ee(&repo, &["init", "e2ee::dir:../storage"]));
     let keys = sandbox.keys();
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert!(output.contains("created key"), "{output}");
     assert!(output.contains("added remote origin"), "{output}");
     let url = sandbox.git(&repo, &["config", "--get", "remote.origin.url"]);
     assert_eq!(
-        fs::canonicalize(url.strip_prefix("git-e2ee::dir:").unwrap()).unwrap(),
+        fs::canonicalize(url.strip_prefix("e2ee::dir:").unwrap()).unwrap(),
         fs::canonicalize(&storage).unwrap()
     );
     assert_eq!(
@@ -122,7 +122,7 @@ fn init_inside_a_repository_creates_a_key_and_adds_origin() {
 fn explicit_full_bootstrap_imports_and_connects_a_fresh_checkout() {
     let sandbox = Sandbox::new();
     let source = sandbox.repository("source");
-    success(&sandbox.e2ee(&source, &["init", "git-e2ee::dir:../storage"]));
+    success(&sandbox.e2ee(&source, &["init", "e2ee::dir:../storage"]));
     sandbox.git(&source, &["push", "-q", "origin", "main"]);
     let tip = sandbox.git(&source, &["rev-parse", "HEAD"]);
     let key = sandbox.keys().pop().unwrap();
@@ -132,7 +132,7 @@ fn explicit_full_bootstrap_imports_and_connects_a_fresh_checkout() {
     sandbox.git(&destination, &["init", "-q", "-b", "main"]);
     sandbox.git(
         &destination,
-        &["remote", "add", "origin", "git-e2ee::dir:../storage"],
+        &["remote", "add", "origin", "e2ee::dir:../storage"],
     );
     let key_arg = key.to_string_lossy().into_owned();
     let missing_opt_in = sandbox.e2ee(&destination, &["bootstrap", "origin", "--key", &key_arg]);
@@ -169,7 +169,7 @@ fn init_refuses_an_existing_remote_before_creating_anything() {
         &["remote", "add", "origin", "https://example.invalid/x.git"],
     );
 
-    let output = sandbox.e2ee(&repo, &["init", "git-e2ee::dir:../storage"]);
+    let output = sandbox.e2ee(&repo, &["init", "e2ee::dir:../storage"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--name"), "{stderr}");
@@ -178,7 +178,7 @@ fn init_refuses_an_existing_remote_before_creating_anything() {
 
     success(&sandbox.e2ee(
         &repo,
-        &["init", "git-e2ee::dir:../storage", "--name", "private"],
+        &["init", "e2ee::dir:../storage", "--name", "private"],
     ));
     sandbox.git(&repo, &["push", "-q", "private", "main"]);
 }
@@ -186,7 +186,7 @@ fn init_refuses_an_existing_remote_before_creating_anything() {
 #[test]
 fn failed_init_removes_the_key_it_created() {
     let sandbox = Sandbox::new();
-    let url = format!("git-e2ee::dir:{}", sandbox.path().join("storage").display());
+    let url = format!("e2ee::dir:{}", sandbox.path().join("storage").display());
 
     success(&sandbox.e2ee(sandbox.path(), &["init", &url]));
     assert_eq!(sandbox.keys().len(), 1);
@@ -203,7 +203,7 @@ fn verify_takes_a_carrier_url_outside_a_repository() {
     let carrier = sandbox.path().join("carrier.git");
     sandbox.git(sandbox.path(), &["init", "-q", "--bare", "carrier.git"]);
     let key = sandbox.path().join("owner.key.json");
-    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
+    let url = format!("e2ee::trusted-local:{}", carrier.display());
     let key_arg = key.to_string_lossy().into_owned();
 
     let output = success(&sandbox.e2ee(sandbox.path(), &["init", &url, "--key", &key_arg]));
@@ -220,7 +220,7 @@ fn verify_takes_a_carrier_url_outside_a_repository() {
 fn verify_rejects_relative_continuity_home() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repository("notes");
-    let url = format!("git-e2ee::dir:{}", sandbox.path().join("storage").display());
+    let url = format!("e2ee::dir:{}", sandbox.path().join("storage").display());
     success(&sandbox.e2ee(&repo, &["init", &url]));
     let key = sandbox.keys().pop().unwrap();
     let key_arg = key.to_string_lossy().into_owned();
@@ -287,7 +287,7 @@ fn unknown_or_plain_remote_names_are_rejected() {
 
     let plain = sandbox.e2ee(&repo, &["verify", "plain"]);
     assert!(!plain.status.success());
-    assert!(String::from_utf8_lossy(&plain.stderr).contains("not a git-e2ee:: remote"));
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("not an e2ee:: remote"));
 }
 
 #[cfg(unix)]
@@ -299,7 +299,7 @@ fn init_with_carrier_hook(sandbox: &Sandbox, hook: &str, body: &str) -> (String,
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     let url = format!(
-        "git-e2ee::trusted-local:{}",
+        "e2ee::trusted-local:{}",
         sandbox.path().join("carrier.git").display()
     );
     let output = sandbox.e2ee(sandbox.path(), &["init", &url]);
@@ -322,8 +322,8 @@ fn local_git_carrier_requires_trusted_opt_in_before_running_receive_hooks() {
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
     for url in [
-        format!("git-e2ee::{}", carrier.display()),
-        format!("git-e2ee::file://{}", carrier.display()),
+        format!("e2ee::{}", carrier.display()),
+        format!("e2ee::file://{}", carrier.display()),
     ] {
         let refused = sandbox.e2ee(sandbox.path(), &["init", &url]);
         assert!(!refused.status.success());
@@ -388,7 +388,7 @@ fn init_refused_by_an_occupied_carrier_branch_removes_its_key() {
     sandbox.git(sandbox.path(), &["init", "-q", "--bare", "carrier.git"]);
     let carrier = sandbox.path().join("carrier.git");
     sandbox.git(&repo, &["push", "-q", &carrier.to_string_lossy(), "main"]);
-    let url = format!("git-e2ee::trusted-local:{}", carrier.display());
+    let url = format!("e2ee::trusted-local:{}", carrier.display());
 
     let output = sandbox.e2ee(sandbox.path(), &["init", &url]);
     assert!(!output.status.success());
@@ -406,7 +406,7 @@ fn a_storage_url_that_git_would_read_as_an_option_runs_nothing() {
         &["keygen", "--output", key.to_str().unwrap()],
     ));
     let marker = sandbox.path().join("executed");
-    let url = format!("git-e2ee::--upload-pack=touch {};", marker.display());
+    let url = format!("e2ee::--upload-pack=touch {};", marker.display());
 
     for arguments in [
         vec!["verify", url.as_str(), "--key", key.to_str().unwrap()],

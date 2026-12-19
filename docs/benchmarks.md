@@ -94,7 +94,7 @@ The sections below record earlier runs and the investigation that led here.
 
 This compares plain Git over `file://` with `--no-local`, `git-remote-gcrypt`
 using its Git backend (`gcrypt::file://...`), and E2EE using its carrier-Git
-backend (the current script uses `git-e2ee::trusted-local:/...`). Initial encryption
+backend (the current script uses `e2ee::trusted-local:/...`). Initial encryption
 is a separate local backend baseline: plain Git pushes to a local bare
 repository, while gcrypt and E2EE use their local-directory backends.
 
@@ -573,7 +573,7 @@ fetch now goes through the continuity floor, and the benchmark scripts use the
 native helper only. The numbers below are kept as recorded.) The direct
 `git-e2ee push` had no clone-local continuity pin, so it deliberately validated
 the complete 100-generation chain on every push. It took 3.12--3.54 seconds in
-this run. Normal Git usage goes through `git-remote-git-e2ee`; set
+this run. Normal Git usage goes through `git-remote-e2ee`; set
 `BENCH_E2EE_PUSH_MODE=native` to benchmark that path. Its first push after 99
 unobserved membership changes spent 3.25 seconds catching its continuity pin
 up once. Later steady-state pushes were:

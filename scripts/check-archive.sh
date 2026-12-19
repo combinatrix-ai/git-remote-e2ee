@@ -10,14 +10,14 @@ export XDG_CACHE_HOME="$tmp/cache" GIT_CONFIG_NOSYSTEM=1 PATH="$tmp/bin:$PATH"
 unset GIT_DIR GIT_WORK_TREE GIT_EXEC_PATH GIT_REMOTE_E2EE_CACHE_DIR
 cd "$tmp"
 test "$(git e2ee --version)" = "git-e2ee $2"
-test -x bin/git-remote-git-e2ee
-test ! -e bin/git-remote-e2ee
+test -x bin/git-remote-e2ee
+test "$(find bin -type f -name 'git-*' | wc -l)" -eq 2
 git init -q --bare carrier
 git init -q -b main source
 cd source
 git -c user.name=Test -c user.email=test@example.invalid commit -qm first --allow-empty
 git tag first
-url="git-e2ee::trusted-local:$tmp/carrier"
+url="e2ee::trusted-local:$tmp/carrier"
 git e2ee init "$url" --key "$tmp/test.key"
 test "$(git remote get-url origin)" = "$url"
 git push origin main --tags

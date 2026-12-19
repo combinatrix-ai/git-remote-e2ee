@@ -58,7 +58,7 @@ if [[ ${BENCH_SKIP_BUILD:-0} != 1 ]]; then
   cargo build --release --bins --manifest-path "$project_root/Cargo.toml"
 fi
 git_e2ee="$project_root/target/release/git-e2ee"
-[[ -x $git_e2ee && -x $project_root/target/release/git-remote-git-e2ee ]] || {
+[[ -x $git_e2ee && -x $project_root/target/release/git-remote-e2ee ]] || {
   echo "release binaries not found under $project_root/target/release" >&2
   exit 1
 }
@@ -250,13 +250,13 @@ git -C "$work/e2ee-client" config maintenance.auto false
 git -C "$work/e2ee-new-client" config gc.auto 0
 git -C "$work/e2ee-new-client" config maintenance.auto false
 "$git_e2ee" keygen --output "$work/repository.key.json" >/dev/null
-(cd "$work" && "$git_e2ee" init "git-e2ee::dir:$work/e2ee-storage" \
+(cd "$work" && "$git_e2ee" init "e2ee::dir:$work/e2ee-storage" \
   --key "$work/repository.key.json" >/dev/null)
-git -C "$work/source" remote add private "git-e2ee::dir:$work/e2ee-storage"
+git -C "$work/source" remote add private "e2ee::dir:$work/e2ee-storage"
 git -C "$work/source" config remote.private.e2ee-key "$work/repository.key.json"
 e2ee_push_command=(git -C "$work/source" push --quiet private "$source_ref:$source_ref")
 for client in e2ee-client e2ee-new-client; do
-  git -C "$work/$client" remote add benchmark "git-e2ee::dir:$work/e2ee-storage"
+  git -C "$work/$client" remote add benchmark "e2ee::dir:$work/e2ee-storage"
 done
 git -C "$work/e2ee-client" config remote.benchmark.e2ee-key "$work/repository.key.json"
 
@@ -282,7 +282,7 @@ new_user_id=$(sed -n 's/^[[:space:]]*"device_id": "\([^"]*\)",$/\1/p' \
 [[ -n $new_user_id ]]
 object_snapshot "$work/e2ee-storage" >"$work/packs-before-device-add.sha256"
 run_phase add_user e2ee device-add "$work/e2ee-storage" "$work/e2ee-new-client" \
-  "$git_e2ee" device-add "git-e2ee::dir:$work/e2ee-storage" "$work/new-user.public.json" \
+  "$git_e2ee" device-add "e2ee::dir:$work/e2ee-storage" "$work/new-user.public.json" \
     --label new-user --expected-device-id "$new_user_id" --role read \
     --key "$work/repository.key.json"
 active_reader_key="$work/new-user.key.json"
@@ -300,7 +300,7 @@ if (( total_readers > 2 )); then
     [[ -n $reader_id ]]
     run_phase "add_reader_$reader_label" e2ee device-add \
       "$work/e2ee-storage" "$work/e2ee-new-client" \
-      "$git_e2ee" device-add "git-e2ee::dir:$work/e2ee-storage" "$reader_public" \
+      "$git_e2ee" device-add "e2ee::dir:$work/e2ee-storage" "$reader_public" \
         --label "reader-$reader_label" --expected-device-id "$reader_id" \
         --role read --key "$work/repository.key.json"
     active_reader_key=$reader_key
@@ -338,7 +338,7 @@ e2ee_received=$(git -C "$work/e2ee-new-client" \
 [[ $e2ee_received == "$expected" ]]
 git -C "$work/raw-client" fsck --full --no-dangling >/dev/null
 git -C "$work/e2ee-new-client" fsck --full --no-dangling >/dev/null
-"$git_e2ee" verify "git-e2ee::dir:$work/e2ee-storage" \
+"$git_e2ee" verify "e2ee::dir:$work/e2ee-storage" \
   --key "$work/repository.key.json" >/dev/null
 
 source_commits=$(git -C "$source_repo" rev-list --count HEAD)
