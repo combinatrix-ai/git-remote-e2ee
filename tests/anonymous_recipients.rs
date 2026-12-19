@@ -6,11 +6,11 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use base64::Engine;
-use git_remote_e2ee::crypto::{KeyFile, object_id};
-use git_remote_e2ee::manifest::{ManifestHeader, peek_manifest_header};
-use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
+use git_e2ee::crypto::{KeyFile, object_id};
+use git_e2ee::manifest::{ManifestHeader, peek_manifest_header};
+use git_e2ee::policy::DeviceRoles;
+use git_e2ee::repository::EncryptedRepository;
+use git_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 
 static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -110,13 +110,13 @@ fn run_metadata_scenario<S: Storage>(
 fn stored_header(storage: impl Storage) -> ManifestHeader {
     let head = storage.read_head().unwrap().unwrap();
     let bytes = storage
-        .get_object(git_remote_e2ee::storage::ObjectKind::Manifest, &head)
+        .get_object(git_e2ee::storage::ObjectKind::Manifest, &head)
         .unwrap();
     assert_eq!(object_id(&bytes), head);
     peek_manifest_header(&bytes).unwrap()
 }
 
-fn assert_storage_is_anonymous(bytes: &[u8], devices: &[git_remote_e2ee::crypto::PublicDevice]) {
+fn assert_storage_is_anonymous(bytes: &[u8], devices: &[git_e2ee::crypto::PublicDevice]) {
     let mut tokens = vec![
         b"reader".to_vec(),
         b"writer".to_vec(),

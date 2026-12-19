@@ -26,14 +26,14 @@ case $(uname -s) in
 esac
 
 work_parent=${BENCH_WORK_PARENT:-/tmp}
-work=$(mktemp -d "$work_parent/git-remote-e2ee-filter-bench.XXXXXX")
+work=$(mktemp -d "$work_parent/git-e2ee-filter-bench.XXXXXX")
 cleanup() {
   if [[ ${BENCH_KEEP_WORK:-0} == 1 ]]; then
     echo "benchmark work directory retained at $work" >&2
     return
   fi
   case "$work" in
-    "$work_parent"/git-remote-e2ee-filter-bench.*) rm -rf -- "$work" ;;
+    "$work_parent"/git-e2ee-filter-bench.*) rm -rf -- "$work" ;;
     *) echo "refusing to remove unexpected benchmark path: $work" >&2 ;;
   esac
 }

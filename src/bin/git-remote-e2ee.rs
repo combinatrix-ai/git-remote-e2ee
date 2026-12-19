@@ -2,16 +2,16 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use git_remote_e2ee::continuity::default_state_dir;
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::error::PublicationUnknown;
-use git_remote_e2ee::git::ensure_sha1_inner_repository;
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{
+use git_e2ee::continuity::default_state_dir;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::error::PublicationUnknown;
+use git_e2ee::git::ensure_sha1_inner_repository;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::repository::{
     EncryptedRepository, PushMode, PushRejection, ReadOnlyDevice, RefChange, RefOutcome, RefPush,
 };
-use git_remote_e2ee::storage::{CasConflict, FilesystemStorage, GitStorage, Storage};
-use git_remote_e2ee::url::{
+use git_e2ee::storage::{CasConflict, FilesystemStorage, GitStorage, Storage};
+use git_e2ee::url::{
     StorageUrl, is_control_or_invisible, redact_carrier_address, safe_diagnostic,
     safe_diagnostic_with_args,
 };
@@ -175,7 +175,7 @@ struct PushBatchOptions {
     force_with_lease: bool,
 }
 
-fn process_push_batch<S: git_remote_e2ee::storage::Storage>(
+fn process_push_batch<S: git_e2ee::storage::Storage>(
     repository: &EncryptedRepository<S>,
     local_repository: &GitRepository,
     remote_name: &str,

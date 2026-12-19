@@ -21,7 +21,7 @@ this premise.
 
 ## Guarantees
 
-The storage provider is treated as malicious. `git-remote-e2ee` aims to
+The storage provider is treated as malicious. `git-e2ee` aims to
 guarantee:
 
 - confidentiality of inner contents and Git metadata: files, paths, refs,

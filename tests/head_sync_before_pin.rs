@@ -6,11 +6,11 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::{FilesystemStorage, ObjectKind, ObjectStage, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::policy::DeviceRoles;
+use git_e2ee::repository::EncryptedRepository;
+use git_e2ee::storage::{FilesystemStorage, ObjectKind, ObjectStage, Storage};
 
 /// Directory storage that records, at each HEAD sync, which head is about to
 /// be pinned and which generation the machine floor still holds.

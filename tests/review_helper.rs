@@ -5,9 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::repository::EncryptedRepository;
+use git_e2ee::storage::FilesystemStorage;
 
 fn add_helper_to_path(command: &mut Command) {
     let helper = Path::new(env!("CARGO_BIN_EXE_git-remote-e2ee"));

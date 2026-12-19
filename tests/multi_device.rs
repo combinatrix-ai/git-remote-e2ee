@@ -1,14 +1,14 @@
 mod support;
-use git_remote_e2ee::gitcmd::GitRepository;
+use git_e2ee::gitcmd::GitRepository;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use support::PushRef;
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::{EncryptedRepository, RefChange};
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::policy::DeviceRoles;
+use git_e2ee::repository::{EncryptedRepository, RefChange};
+use git_e2ee::storage::FilesystemStorage;
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")

@@ -1,4 +1,4 @@
-use git_remote_e2ee::gitcmd::GitRepository;
+use git_e2ee::gitcmd::GitRepository;
 mod support;
 
 use std::env;
@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::{EncryptedRepository, RecoveryClass};
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, ObjectKind, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::policy::DeviceRoles;
+use git_e2ee::repository::{EncryptedRepository, RecoveryClass};
+use git_e2ee::storage::{FilesystemStorage, GitStorage, ObjectKind, Storage};
 
 static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -278,7 +278,7 @@ fn read_only_device_can_read_a_recovery_report() {
         .unwrap();
     let (floor_id, _) = owner_repository.current_manifest().unwrap();
     let invalid_bytes = b"malformed but content-addressed manifest";
-    let invalid_id = git_remote_e2ee::crypto::object_id(invalid_bytes);
+    let invalid_id = git_e2ee::crypto::object_id(invalid_bytes);
     storage
         .put_object_if_absent(ObjectKind::Manifest, &invalid_id, invalid_bytes)
         .unwrap();

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
+use git_e2ee::crypto::{KeyFile, PublicDevice};
 
 fn run_cli(state_home: &Path, args: &[String]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_git-e2ee"))

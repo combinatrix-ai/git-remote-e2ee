@@ -13,16 +13,13 @@ pub(crate) fn report_chacha20_backend() {
 
     static REPORTED: OnceLock<()> = OnceLock::new();
     REPORTED.get_or_init(|| {
-        eprintln!(
-            "git-remote-e2ee trace chacha20_backend={}",
-            chacha20_backend()
-        );
+        eprintln!("git-e2ee trace chacha20_backend={}", chacha20_backend());
     });
 }
 
 pub(crate) fn count(name: &'static str, value: usize) {
     if enabled() {
-        eprintln!("git-remote-e2ee trace count={name} value={value}");
+        eprintln!("git-e2ee trace count={name} value={value}");
     }
 }
 
@@ -59,7 +56,7 @@ impl Drop for Span {
     fn drop(&mut self) {
         if let Some(started) = self.started {
             eprintln!(
-                "git-remote-e2ee trace phase={} elapsed_ms={}",
+                "git-e2ee trace phase={} elapsed_ms={}",
                 self.name,
                 started.elapsed().as_millis()
             );
@@ -100,7 +97,7 @@ impl Drop for Io {
     fn drop(&mut self) {
         if self.started.is_some() {
             eprintln!(
-                "git-remote-e2ee trace io={} elapsed_ms={} bytes={}",
+                "git-e2ee trace io={} elapsed_ms={} bytes={}",
                 self.name,
                 self.elapsed_nanos / 1_000_000,
                 self.bytes

@@ -13,7 +13,7 @@ The project builds two binaries:
 - `git-remote-e2ee`: the remote helper Git runs automatically for `e2ee::` URLs
 
 ```console
-cargo install --locked --git https://github.com/combinatrix-ai/git-remote-e2ee
+cargo install --locked git-e2ee
 git-e2ee --help
 ```
 
@@ -26,6 +26,24 @@ Other architectures use the backend selected for their target.
 
 From a checkout, use `cargo install --locked --path .` instead. Both binaries must be on
 `PATH` for Git to find the helper.
+
+## Upgrading to 0.3.0
+
+The package is now `git-e2ee`. Both versions install `git-e2ee` and
+`git-remote-e2ee`. Keep each pair in its own directory and switch both
+together. For **v9**, keep the existing `e2ee::` URL, key and checkout.
+Check each remote before resuming writes:
+
+```console
+git e2ee verify origin
+git ls-remote origin
+```
+
+Keep the old binaries in a separate
+directory until verification succeeds. Never delete a continuity record to
+bypass a format error. Legacy local floors and checkout progress below
+format 3 are rejected. For **v8**, keep the old binaries and follow
+[Moving from v8 to v9](#moving-from-v8-to-v9) before switching.
 
 ## Storage URLs
 
@@ -92,7 +110,7 @@ rejected without migration.
 ## Git host as storage (carrier-Git backend)
 
 Any ordinary Git repository can carry the ciphertext: GitHub, GitLab, or a bare
-repository. `git-remote-e2ee` stores everything on one branch, `main` by
+repository. `git-e2ee` stores everything on one branch, `main` by
 default. Append `#<branch>` to the URL to use another branch, for example
 `e2ee::https://git.example/user/notes.git#vault`. Initialization refuses a
 branch that already exists, such as the `main` a hosting provider creates
@@ -121,7 +139,7 @@ The carrier holds only this outer structure:
 ```text
 refs/heads/main
 ├── README.md        plaintext notice: encrypted repository, do not edit
-├── FORMAT           "git-remote-e2ee storage 8"
+├── FORMAT           "git-remote-e2ee storage 9"
 ├── .gitattributes   "* -delta"
 ├── HEAD
 ├── packs/aa/<opaque-id>/00000000

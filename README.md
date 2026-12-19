@@ -1,4 +1,4 @@
-<h1 align="center">git-remote-e2ee</h1>
+<h1 align="center">git-e2ee</h1>
 
 <p align="center">
   <strong>Git your host can't read.</strong><br />
@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/combinatrix-ai/git-remote-e2ee/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/combinatrix-ai/git-remote-e2ee/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/combinatrix-ai/git-e2ee/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/combinatrix-ai/git-e2ee/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
   <img alt="Status: prototype" src="https://img.shields.io/badge/status-prototype-orange.svg" />
 </p>
@@ -26,9 +26,9 @@
 
 > [!WARNING]
 > This is a developer preview that has not had an independent security review.
-> Within the `0.2.x` series, the storage, floor, and key formats stay readable and
+> Within the `0.3.x` series, the storage, floor, and key formats stay readable and
 > writable; a release that changes them bumps the minor version and ships a
-> tested migration procedure first. Do not use it as your only copy of anything:
+> tested migration procedure from the immediately preceding format. Do not use it as your only copy of anything:
 > keep an independent copy of every repository and every key.
 
 ## Post-quantum by default
@@ -58,7 +58,7 @@ End-to-end encryption keeps the key on your devices: an intruder finds only
 locked boxes, and anything they change is rejected.
 
 <p align="center">
-  <img src="docs/art/why-e2ee.svg" alt="Left: with a private repository your files sit on GitHub or GitLab in readable form, so a hacker who breaks in reads everything. Right: with git-remote-e2ee the host holds only locked boxes and the key stays on your laptop, so a hacker who breaks in finds nothing readable." width="720" />
+  <img src="docs/art/why-e2ee.svg" alt="Left: with a private repository your files sit on GitHub or GitLab in readable form, so a hacker who breaks in reads everything. Right: with git-e2ee the host holds only locked boxes and the key stays on your laptop, so a hacker who breaks in finds nothing readable." width="720" />
 </p>
 
 - **Good fits:** notes and journals, unpublished research, client or NDA work,
@@ -67,16 +67,16 @@ locked boxes, and anything they change is rejected.
   hosted CI on the plaintext, and nobody can recover your data if you lose
   every key.
 
-## Why git-remote-e2ee
+## Why git-e2ee
 
 Encrypting Git is not new. File-level tools such as
 [`git-crypt`](https://github.com/AGWA/git-crypt) encrypt selected files, and
 [`git-remote-gcrypt`](https://github.com/spwhitton/git-remote-gcrypt) has
-encrypted whole repositories with GnuPG for years. `git-remote-e2ee` hides the
+encrypted whole repositories with GnuPG for years. `git-e2ee` hides the
 whole repository like gcrypt, and fixes what makes that painful to live with:
 
 <p align="center">
-  <img src="docs/art/pillars.svg" alt="Fast: a one-line push grows remote storage by 4.5 KB with plain Git, 921 MB with gcrypt, and 23.9 KB with git-remote-e2ee v9; bar charts compare push, fetch, and memory on the Godot repository. Safe: when two devices push at once, one wins and the other is rejected. No master key: every push gets a fresh key for each device, and a revoked device gets none for later pushes." width="860" />
+  <img src="docs/art/pillars.svg" alt="Fast: a one-line push grows remote storage by 4.5 KB with plain Git, 921 MB with gcrypt, and 23.9 KB with git-e2ee v9; bar charts compare push, fetch, and memory on the Godot repository. Safe: when two devices push at once, one wins and the other is rejected. No master key: every push gets a fresh key for each device, and a revoked device gets none for later pushes." width="860" />
 </p>
 
 - **Fast: pushes upload only what changed.** A one-line change added
@@ -95,7 +95,7 @@ whole repository like gcrypt, and fixes what makes that painful to live with:
   erase someone else's work.
 - **No master key: nothing long-lived is shared.** git-crypt protects a
   repository with one symmetric key that every collaborator ends up holding,
-  and it cannot revoke anyone. `git-remote-e2ee` creates a fresh random key for
+  and it cannot revoke anyone. `git-e2ee` creates a fresh random key for
   every push and wraps it separately for each authorized device's own key. An
   administrator can revoke one device without rewriting history, and the
   revoked device gets no keys for anything pushed after that.
@@ -114,20 +114,25 @@ atomically moves one opaque `HEAD` pointer.
 
 ## Quick start
 
-Install from source (a Rust toolchain is required). This installs both
+[Download a release](https://github.com/combinatrix-ai/git-e2ee/releases/latest)
+or install from crates.io with Cargo. This installs both
 `git-e2ee`, the setup CLI, and `git-remote-e2ee`, the helper Git calls for
 `e2ee::` URLs. Both must be on `PATH`.
 
 ```console
-cargo install --locked --git https://github.com/combinatrix-ai/git-remote-e2ee
+cargo install --locked git-e2ee
 ```
+
+**Upgrading?** The helper name and `e2ee::` URLs stay the same.
+See the [upgrade guide](docs/guide.md#upgrading-to-030) before switching.
+Storage v9 keeps its existing wire format.
 
 Use an empty GitHub repository as encrypted storage and push an existing
 project to it:
 
 ```console
 cd my-notes
-git-e2ee init https://github.com/you/notes-encrypted.git
+git e2ee init https://github.com/you/notes-encrypted.git
 git push -u origin main
 ```
 
@@ -151,9 +156,9 @@ backend.
 
 **File-level tools** such as git-crypt encrypt selected files inside an
 otherwise normal repository. **Encrypted remotes**, git-remote-gcrypt and
-`git-remote-e2ee`, encrypt the whole repository, history included.
+`git-e2ee`, encrypt the whole repository, history included.
 
-| | Private repo | `git-crypt` | `git-remote-gcrypt` | `git-remote-e2ee` |
+| | Private repo | `git-crypt` | `git-remote-gcrypt` | `git-e2ee` |
 |---|:---:|:---:|:---:|:---:|
 | Host sees file contents | yes | unprotected files only | no | no |
 | Host sees file names, commits, branches | yes | yes | no | no |
@@ -180,7 +185,7 @@ Pick something else when it fits better:
 
 ## Security model
 
-The storage provider is treated as malicious. `git-remote-e2ee` keeps file
+The storage provider is treated as malicious. `git-e2ee` keeps file
 contents and Git metadata (paths, refs, authors, messages) confidential,
 rejects any state not signed by a device with write authority, and makes a
 clone that has synced before refuse older or diverging history.

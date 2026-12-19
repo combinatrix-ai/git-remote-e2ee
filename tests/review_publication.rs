@@ -7,11 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::error::PublicationUnknown;
-use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::{EncryptedRepository, InitializeError};
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::error::PublicationUnknown;
+use git_e2ee::policy::DeviceRoles;
+use git_e2ee::repository::{EncryptedRepository, InitializeError};
+use git_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 use support::PushRef;
 
 const WORKER_ENV: &str = "REVIEW_PUBLICATION_WORKER";
@@ -768,9 +768,9 @@ fn run_carrier_poison_worker() {
     );
     let error = repository
         .push_ref(
-            &git_remote_e2ee::gitcmd::GitRepository::open(&setup.source).unwrap(),
+            &git_e2ee::gitcmd::GitRepository::open(&setup.source).unwrap(),
             "refs/heads/main",
-            git_remote_e2ee::repository::RefChange::Update {
+            git_e2ee::repository::RefChange::Update {
                 source: "refs/heads/main",
                 force: false,
             },
@@ -1568,7 +1568,7 @@ fn run_recover_without_directory_sync_worker() {
     let checkout = root.join("checkout");
     fs::create_dir_all(&checkout).unwrap();
     git(&checkout, &["init", "-q", "-b", "main"]);
-    let checkout = git_remote_e2ee::gitcmd::GitRepository::open(&checkout).unwrap();
+    let checkout = git_e2ee::gitcmd::GitRepository::open(&checkout).unwrap();
 
     let reader_state = state_home.join("reader");
     let reader_floor = reader_state.join(&repository_root).join("continuity.json");

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
+use git_e2ee::crypto::KeyFile;
 
 struct Sandbox {
     root: tempfile::TempDir,
@@ -331,7 +331,7 @@ fn carrier_publication_ignores_user_hooks_and_signing() {
     );
     assert_eq!(
         author,
-        "git-remote-e2ee <git-remote-e2ee@invalid> git-remote-e2ee <git-remote-e2ee@invalid>"
+        "git-e2ee <git-e2ee@invalid> git-e2ee <git-e2ee@invalid>"
     );
     let signature = sandbox.git(&carrier, &["cat-file", "commit", &tip]);
     assert!(!signature.contains("gpgsig"), "{signature}");

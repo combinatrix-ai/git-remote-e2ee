@@ -37,7 +37,7 @@ if (( available_kib < required_kib )); then
 fi
 
 work_parent=${TMPDIR:-/tmp}
-work=$(mktemp -d "$work_parent/git-remote-e2ee-bench.XXXXXX")
+work=$(mktemp -d "$work_parent/git-e2ee-bench.XXXXXX")
 export XDG_STATE_HOME="$work/xdg-state" XDG_CONFIG_HOME="$work/xdg-config"
 cleanup() {
   if [[ ${BENCH_KEEP_WORK:-0} == 1 ]]; then
@@ -45,7 +45,7 @@ cleanup() {
     return
   fi
   case "$work" in
-    "$work_parent"/git-remote-e2ee-bench.*) rm -rf -- "$work" ;;
+    "$work_parent"/git-e2ee-bench.*) rm -rf -- "$work" ;;
     *) echo "refusing to remove unexpected benchmark path: $work" >&2 ;;
   esac
 }
@@ -153,14 +153,14 @@ run_phase verify "$git_e2ee" verify \
 
 old_head=$(git -C "$work/source" rev-parse "$source_ref")
 tree=$(git -C "$work/source" rev-parse "$old_head^{tree}")
-marker_blob=$(printf 'git-remote-e2ee benchmark marker\n' | \
+marker_blob=$(printf 'git-e2ee benchmark marker\n' | \
   git -C "$work/source" hash-object -w --stdin)
 benchmark_index="$work/benchmark.index"
 GIT_INDEX_FILE="$benchmark_index" git -C "$work/source" read-tree "$tree"
 GIT_INDEX_FILE="$benchmark_index" git -C "$work/source" update-index \
-  --add --cacheinfo "100644,$marker_blob,git-remote-e2ee-benchmark-marker.txt"
+  --add --cacheinfo "100644,$marker_blob,git-e2ee-benchmark-marker.txt"
 tree=$(GIT_INDEX_FILE="$benchmark_index" git -C "$work/source" write-tree)
-new_head=$(printf 'git-remote-e2ee benchmark increment\n' | \
+new_head=$(printf 'git-e2ee benchmark increment\n' | \
   git -C "$work/source" -c user.name=Benchmark -c user.email=benchmark@example.invalid \
     commit-tree "$tree" -p "$old_head")
 git -C "$work/source" update-ref "$source_ref" "$new_head" "$old_head"

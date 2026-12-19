@@ -25,7 +25,7 @@ shift
 branches=${BENCH_BRANCHES:-50}
 tags=${BENCH_TAGS:-1000}
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/git-remote-e2ee-processes.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/git-e2ee-processes.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 export XDG_STATE_HOME="$work/xdg-state" XDG_CONFIG_HOME="$work/xdg-config"
 export GIT_CONFIG_NOSYSTEM=1 HOME="$work/home"

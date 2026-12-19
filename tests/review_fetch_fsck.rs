@@ -5,9 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::repository::EncryptedRepository;
+use git_e2ee::storage::FilesystemStorage;
 
 fn git_output(repo: &Path, args: &[&str], global_config: &Path, with_helper: bool) -> Output {
     let mut command = Command::new("git");

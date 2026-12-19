@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::policy::{DeviceRecord, DeviceRoles, PolicyState};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::policy::{DeviceRecord, DeviceRoles, PolicyState};
 
 fn git(global_config: &Path, args: &[&str]) -> Output {
     Command::new("git")

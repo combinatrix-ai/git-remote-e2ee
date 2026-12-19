@@ -5,7 +5,7 @@ usage() {
   cat >&2 <<'EOF'
 usage: benchmark-comparison.sh SOURCE_GIT_REPOSITORY [RESULTS_DIRECTORY]
 
-Compares a local bare Git remote with the git-remote-e2ee filesystem backend.
+Compares a local bare Git remote with the git-e2ee filesystem backend.
 The source repository is cloned into an isolated temporary directory and is
 never modified. Set BENCH_TOTAL_READERS to an integer of at least 2 to exercise
 recipient scaling (default: 2). Set BENCH_KEEP_WORK=1 to retain the temporary
@@ -65,7 +65,7 @@ git_e2ee="$project_root/target/release/git-e2ee"
 export PATH="$project_root/target/release:$PATH"
 
 work_parent=${TMPDIR:-/tmp}
-work=$(mktemp -d "$work_parent/git-remote-e2ee-compare.XXXXXX")
+work=$(mktemp -d "$work_parent/git-e2ee-compare.XXXXXX")
 export XDG_STATE_HOME="$work/xdg-state" XDG_CONFIG_HOME="$work/xdg-config"
 cleanup() {
   if [[ ${BENCH_KEEP_WORK:-0} == 1 ]]; then
@@ -73,7 +73,7 @@ cleanup() {
     return
   fi
   case "$work" in
-    "$work_parent"/git-remote-e2ee-compare.*) rm -rf -- "$work" ;;
+    "$work_parent"/git-e2ee-compare.*) rm -rf -- "$work" ;;
     *) echo "refusing to remove unexpected benchmark path: $work" >&2 ;;
   esac
 }
@@ -182,7 +182,7 @@ make_commit() {
 
   case $scenario in
     tiny_change)
-      blob=$(printf 'git-remote-e2ee comparison benchmark tiny change\n' |
+      blob=$(printf 'git-e2ee comparison benchmark tiny change\n' |
         git -C "$work/source" hash-object -w --stdin)
       GIT_INDEX_FILE="$index_file" git -C "$work/source" update-index \
         --add --cacheinfo "100644,$blob,.git-e2ee-benchmark/tiny-change.txt"

@@ -3,18 +3,18 @@ use std::fs;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use git_remote_e2ee::crypto::{
+use git_e2ee::crypto::{
     KeyFile, SubkeyKind, derive_subkey, open_deterministic, open_with_key, random_seed,
     seal_deterministic, seal_with_key,
 };
-use git_remote_e2ee::error::Unsupported;
-use git_remote_e2ee::manifest::{
+use git_e2ee::error::Unsupported;
+use git_e2ee::manifest::{
     Manifest, ManifestAuthorization, ManifestHeader, PackDescriptor, seal_manifest,
     wrap_predecessor_key,
 };
-use git_remote_e2ee::policy::{DeviceRecord, DeviceRoles, PolicyState};
-use git_remote_e2ee::repository::{EncryptedRepository, InitializeError};
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_e2ee::policy::{DeviceRecord, DeviceRoles, PolicyState};
+use git_e2ee::repository::{EncryptedRepository, InitializeError};
+use git_e2ee::storage::FilesystemStorage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -63,7 +63,7 @@ fn policy_transition(
     let previous_key = [0x51; 32];
     let previous = "12".repeat(32);
     let manifest = Manifest {
-        format_version: git_remote_e2ee::FORMAT_VERSION,
+        format_version: git_e2ee::FORMAT_VERSION,
         repository_root: owner.repository_root.clone(),
         generation,
         previous: Some(previous.clone()),
@@ -285,42 +285,33 @@ fn noncanonical_padding_is_rejected() {
     let nonzero_padding = mutate_sealed_region(&encrypted, &generation_key, |region| {
         *region.last_mut().unwrap() = 1;
     });
-    assert!(git_remote_e2ee::manifest::open_manifest(&nonzero_padding, &generation_key).is_err());
+    assert!(git_e2ee::manifest::open_manifest(&nonzero_padding, &generation_key).is_err());
 
     let wrong_declared_length = mutate_sealed_region(&encrypted, &generation_key, |region| {
         region[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     });
-    assert!(
-        git_remote_e2ee::manifest::open_manifest(&wrong_declared_length, &generation_key).is_err()
-    );
+    assert!(git_e2ee::manifest::open_manifest(&wrong_declared_length, &generation_key).is_err());
 
     let wrong_total_length = mutate_sealed_region(&encrypted, &generation_key, |region| {
         region.pop();
     });
-    assert!(
-        git_remote_e2ee::manifest::open_manifest(&wrong_total_length, &generation_key).is_err()
-    );
+    assert!(git_e2ee::manifest::open_manifest(&wrong_total_length, &generation_key).is_err());
 
     let nonzero_policy_padding = mutate_policy_region(&encrypted, &generation_key, |region| {
         *region.last_mut().unwrap() = 1;
     });
-    assert!(
-        git_remote_e2ee::manifest::open_manifest(&nonzero_policy_padding, &generation_key).is_err()
-    );
+    assert!(git_e2ee::manifest::open_manifest(&nonzero_policy_padding, &generation_key).is_err());
 
     let wrong_policy_length = mutate_policy_region(&encrypted, &generation_key, |region| {
         region[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     });
-    assert!(
-        git_remote_e2ee::manifest::open_manifest(&wrong_policy_length, &generation_key).is_err()
-    );
+    assert!(git_e2ee::manifest::open_manifest(&wrong_policy_length, &generation_key).is_err());
 
     let wrong_policy_total_length = mutate_policy_region(&encrypted, &generation_key, |region| {
         region.pop();
     });
     assert!(
-        git_remote_e2ee::manifest::open_manifest(&wrong_policy_total_length, &generation_key)
-            .is_err()
+        git_e2ee::manifest::open_manifest(&wrong_policy_total_length, &generation_key).is_err()
     );
 
     let noncanonical_policy = mutate_policy_region(&encrypted, &generation_key, |region| {
@@ -330,9 +321,7 @@ fn noncanonical_padding_is_rejected() {
         region.pop();
         region[..4].copy_from_slice(&((declared + 1) as u32).to_le_bytes());
     });
-    assert!(
-        git_remote_e2ee::manifest::open_manifest(&noncanonical_policy, &generation_key).is_err()
-    );
+    assert!(git_e2ee::manifest::open_manifest(&noncanonical_policy, &generation_key).is_err());
 }
 
 #[test]

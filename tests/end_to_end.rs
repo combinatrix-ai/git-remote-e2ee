@@ -1,4 +1,4 @@
-use git_remote_e2ee::gitcmd::GitRepository;
+use git_e2ee::gitcmd::GitRepository;
 mod support;
 use support::PushRef;
 
@@ -13,17 +13,17 @@ use std::thread;
 
 use anyhow::Result;
 use base64::Engine;
-use git_remote_e2ee::crypto::{KeyFile, object_id, random_key};
-use git_remote_e2ee::error::PublicationUnknown;
-use git_remote_e2ee::manifest::{
+use git_e2ee::crypto::{KeyFile, object_id, random_key};
+use git_e2ee::error::PublicationUnknown;
+use git_e2ee::manifest::{
     Manifest, ManifestAuthorization, PackDescriptor, open_manifest, peek_manifest_header,
     seal_manifest, unwrap_generation_key, verify_manifest, wrap_predecessor_key,
 };
-use git_remote_e2ee::policy::{DeviceRoles, PolicyState};
-use git_remote_e2ee::repository::{
+use git_e2ee::policy::{DeviceRoles, PolicyState};
+use git_e2ee::repository::{
     EncryptedRepository, PushMode, PushRejection, RecoveryClass, RefChange, RefOutcome, RefPush,
 };
-use git_remote_e2ee::storage::{
+use git_e2ee::storage::{
     AmbiguousPublication, CasConflict, FilesystemStorage, HeadPublicationFailure,
     HeadPublicationResult, ObjectKind, ObjectStage, RecoveryCommit, RecoveryHistory, Storage,
 };
@@ -363,7 +363,7 @@ fn manifest_with_header(header: serde_json::Value) -> Vec<u8> {
 fn recover_report<S: Storage>(
     repository: &EncryptedRepository<S>,
     repo: &Path,
-) -> Result<git_remote_e2ee::repository::RecoveryReport> {
+) -> Result<git_e2ee::repository::RecoveryReport> {
     repository.recover(&GitRepository::open(repo).unwrap())
 }
 
@@ -372,7 +372,7 @@ fn recovery_budget_exhaustion_inside_candidate_discovery_is_fatal() {
     let temporary = tempfile::tempdir().unwrap();
     let (key, storage, repo, floor, junk_id) = floor_with_malformed_head(temporary.path());
     let oversized = manifest_with_header(serde_json::json!({
-        "format_version": git_remote_e2ee::FORMAT_VERSION,
+        "format_version": git_e2ee::FORMAT_VERSION,
         "repository_root": key.repository_root,
         "generation": 1,
         "previous": floor,
@@ -456,7 +456,7 @@ fn recover_refuses_a_head_with_a_future_manifest_schema() {
     let temporary = tempfile::tempdir().unwrap();
     let (key, storage, repo, floor, junk_id) = floor_with_malformed_head(temporary.path());
     let future = manifest_with_header(serde_json::json!({
-        "format_version": git_remote_e2ee::FORMAT_VERSION + 1,
+        "format_version": git_e2ee::FORMAT_VERSION + 1,
         "repository_root": key.repository_root,
         "generation": 1,
         "previous": floor,
@@ -2417,7 +2417,7 @@ fn an_oversized_storage_head_is_reported_invalid() {
     let floor = storage.read_head().unwrap().unwrap();
     fs::write(
         storage_path.join("HEAD"),
-        vec![b'a'; git_remote_e2ee::storage::MAX_HEAD_BYTES as usize + 1],
+        vec![b'a'; git_e2ee::storage::MAX_HEAD_BYTES as usize + 1],
     )
     .unwrap();
 
@@ -2877,7 +2877,7 @@ fn directory_format_mismatch_names_the_found_format() {
     let error = format!("{:#}", encrypted.verify_ciphertext().unwrap_err());
     assert!(
         error.contains(&format!(
-            "storage at {} uses format 10; this git-remote-e2ee reads format 9",
+            "storage at {} uses format 10; this git-e2ee reads format 9",
             remote_path.display()
         )),
         "{error}"
@@ -2887,7 +2887,7 @@ fn directory_format_mismatch_names_the_found_format() {
     fs::remove_file(remote_path.join("FORMAT")).unwrap();
     let error = format!("{:#}", encrypted.verify_ciphertext().unwrap_err());
     assert!(
-        error.contains("uses format 5 or earlier; this git-remote-e2ee reads format 9"),
+        error.contains("uses format 5 or earlier; this git-e2ee reads format 9"),
         "{error}"
     );
 }

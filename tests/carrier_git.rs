@@ -1,4 +1,4 @@
-use git_remote_e2ee::gitcmd::GitRepository;
+use git_e2ee::gitcmd::GitRepository;
 mod support;
 use support::PushRef;
 
@@ -12,15 +12,15 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use git_remote_e2ee::crypto::{KeyFile, object_id, random_key};
-use git_remote_e2ee::error::BudgetExhausted;
-use git_remote_e2ee::manifest::{
+use git_e2ee::crypto::{KeyFile, object_id, random_key};
+use git_e2ee::error::BudgetExhausted;
+use git_e2ee::manifest::{
     Manifest, ManifestAuthorization, open_manifest, peek_manifest_header, seal_manifest,
     unwrap_generation_key, wrap_predecessor_key,
 };
-use git_remote_e2ee::policy::{DeviceRoles, PolicyState};
-use git_remote_e2ee::repository::{EncryptedRepository, PushRejection, RecoveryClass, RefChange};
-use git_remote_e2ee::storage::{CasConflict, GitStorage, ObjectKind, Storage};
+use git_e2ee::policy::{DeviceRoles, PolicyState};
+use git_e2ee::repository::{EncryptedRepository, PushRejection, RecoveryClass, RefChange};
+use git_e2ee::storage::{CasConflict, GitStorage, ObjectKind, Storage};
 
 static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1819,7 +1819,7 @@ fn carrier_format_mismatch_names_the_found_format() {
     let error = read_error();
     assert!(
         error.contains(&format!(
-            "storage at {} uses format 10; this git-remote-e2ee reads format 9",
+            "storage at {} uses format 10; this git-e2ee reads format 9",
             carrier.display()
         )),
         "{error}"
@@ -1830,7 +1830,7 @@ fn carrier_format_mismatch_names_the_found_format() {
     });
     let error = read_error();
     assert!(
-        error.contains("uses format 5 or earlier; this git-remote-e2ee reads format 9"),
+        error.contains("uses format 5 or earlier; this git-e2ee reads format 9"),
         "{error}"
     );
 }

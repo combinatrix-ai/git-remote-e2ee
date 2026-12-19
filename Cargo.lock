@@ -432,8 +432,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "git-remote-e2ee"
-version = "0.2.0"
+name = "git-e2ee"
+version = "0.3.0"
 dependencies = [
  "aead-stream",
  "anyhow",

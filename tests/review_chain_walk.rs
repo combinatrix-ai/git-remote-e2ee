@@ -4,10 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::repository::{EncryptedRepository, RecoveryClass, RefChange};
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::repository::{EncryptedRepository, RecoveryClass, RefChange};
+use git_e2ee::storage::{FilesystemStorage, GitStorage, Storage};
 use support::PushRef;
 
 fn git(repo: &Path, args: &[&str]) -> String {

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
+use git_e2ee::crypto::KeyFile;
 
 struct Machine {
     root: tempfile::TempDir,

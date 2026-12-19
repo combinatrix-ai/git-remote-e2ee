@@ -1,4 +1,4 @@
-use git_remote_e2ee::gitcmd::GitRepository;
+use git_e2ee::gitcmd::GitRepository;
 mod support;
 use support::PushRef;
 
@@ -8,10 +8,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::policy::DeviceRoles;
-use git_remote_e2ee::repository::{EncryptedRepository, RefChange};
-use git_remote_e2ee::storage::FilesystemStorage;
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::policy::DeviceRoles;
+use git_e2ee::repository::{EncryptedRepository, RefChange};
+use git_e2ee::storage::FilesystemStorage;
 
 fn git_output(repo: &Path, args: &[&str], with_helper: bool) -> Output {
     let mut command = Command::new("git");

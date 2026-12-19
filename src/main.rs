@@ -4,17 +4,17 @@ use std::process::Command as Process;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use git_remote_e2ee::continuity::default_state_dir;
-use git_remote_e2ee::crypto::{KeyFile, PublicDevice};
-use git_remote_e2ee::error::{
+use git_e2ee::continuity::default_state_dir;
+use git_e2ee::crypto::{KeyFile, PublicDevice};
+use git_e2ee::error::{
     PublicationUnknown, PublishedContinuityFloorNotSaved, RevocationRecoveryNeeded,
 };
-use git_remote_e2ee::git::ensure_sha1_inner_repository;
-use git_remote_e2ee::gitcmd::GitRepository;
-use git_remote_e2ee::policy::{DeviceRoles, validate_device_label};
-use git_remote_e2ee::repository::{EncryptedRepository, InitializeError, RecoveryReport};
-use git_remote_e2ee::storage::{FilesystemStorage, GitStorage};
-use git_remote_e2ee::url::{
+use git_e2ee::git::ensure_sha1_inner_repository;
+use git_e2ee::gitcmd::GitRepository;
+use git_e2ee::policy::{DeviceRoles, validate_device_label};
+use git_e2ee::repository::{EncryptedRepository, InitializeError, RecoveryReport};
+use git_e2ee::storage::{FilesystemStorage, GitStorage};
+use git_e2ee::url::{
     StorageUrl, redact_carrier_address, safe_diagnostic, safe_diagnostic_with_args,
 };
 
@@ -619,17 +619,17 @@ fn print_recovery_report(report: &RecoveryReport) {
 }
 
 fn format_recovery_report(report: &RecoveryReport) -> String {
-    let mut lines = vec![if report.classification
-        == git_remote_e2ee::repository::RecoveryClass::Valid
-    {
-        "storage head: valid".to_owned()
-    } else {
-        format!(
-            "storage head: {} ({})",
-            report.classification.name(),
-            report.reason
-        )
-    }];
+    let mut lines = vec![
+        if report.classification == git_e2ee::repository::RecoveryClass::Valid {
+            "storage head: valid".to_owned()
+        } else {
+            format!(
+                "storage head: {} ({})",
+                report.classification.name(),
+                report.reason
+            )
+        },
+    ];
     if let Some(head) = &report.head_id {
         lines.push(format!("head manifest: {head}"));
     }
@@ -668,7 +668,7 @@ fn format_recovery_report(report: &RecoveryReport) -> String {
     if report.conflict {
         lines.push("conflict: authenticated history contains a fork".to_owned());
     }
-    if report.classification != git_remote_e2ee::repository::RecoveryClass::Valid
+    if report.classification != git_e2ee::repository::RecoveryClass::Valid
         && let Some(limitation) = &report.blocked_reason
     {
         lines.push(format!("diagnosis limitation: {limitation}"));
@@ -693,7 +693,7 @@ mod tests {
     use clap::Parser;
 
     use super::{Cli, Command, format_recovery_report};
-    use git_remote_e2ee::repository::{RecoveryClass, RecoveryReport};
+    use git_e2ee::repository::{RecoveryClass, RecoveryReport};
 
     #[test]
     fn recover_cli_has_no_publication_flags() {

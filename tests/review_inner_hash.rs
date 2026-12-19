@@ -6,10 +6,10 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_remote_e2ee::crypto::KeyFile;
-use git_remote_e2ee::git::validate_inner_refs;
-use git_remote_e2ee::repository::EncryptedRepository;
-use git_remote_e2ee::storage::{FilesystemStorage, Storage};
+use git_e2ee::crypto::KeyFile;
+use git_e2ee::git::validate_inner_refs;
+use git_e2ee::repository::EncryptedRepository;
+use git_e2ee::storage::{FilesystemStorage, Storage};
 
 fn git(repo: &Path, args: &[&str]) -> Output {
     Command::new("git")
