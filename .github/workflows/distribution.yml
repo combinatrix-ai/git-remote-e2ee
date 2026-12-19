@@ -25,19 +25,19 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
           platform=$(rustc -vV | awk '/^host:/ {print $2}')
           cargo build --release --bins --locked
-          mkdir dist
-          archive="dist/git-e2ee-v$version-$platform.tar.gz"
+          mkdir -p target/dist
+          archive="target/dist/git-e2ee-v$version-$platform.tar.gz"
           tar -czf "$archive" LICENSE README.md -C target/release git-e2ee git-remote-git-e2ee
           bash scripts/check-archive.sh "$archive" "$version"
           if [[ "$platform" == x86_64-unknown-linux-gnu ]]; then
             cargo package --locked
-            cp "target/package/git-e2ee-$version.crate" dist/
-            git archive --prefix="git-e2ee-$version/" --format=tar.gz -o "dist/git-e2ee-$version-source.tar.gz" HEAD
+            cp "target/package/git-e2ee-$version.crate" target/dist/
+            git archive --prefix="git-e2ee-$version/" --format=tar.gz -o "target/dist/git-e2ee-$version-source.tar.gz" HEAD
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.os }}
-          path: dist/*
+          path: target/dist/*
           if-no-files-found: error
   attest:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -58,10 +58,10 @@ jobs:
       - id: provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*
+          subject-path: target/dist/*
       - run: cp "${{ steps.provenance.outputs.bundle-path }}" dist/provenance.sigstore.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
-          path: dist/*
+          path: target/dist/*
           if-no-files-found: error
